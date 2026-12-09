@@ -1,0 +1,57 @@
+name: Build & Release BilibiliTV APK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK 35
+        uses: android-actions/setup-android@v3
+
+      - name: Ensure Android Platform 35 & Build-Tools 35.0.0
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build Universal Signed APK (Zero Gradle)
+        run: |
+          VERSION_NAME="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            VERSION_NAME="1.0.0"
+          fi
+          BILI_VERSION_NAME="$VERSION_NAME" sh build.sh
+
+      - name: Upload APK Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BilibiliTV-APK
+          path: |
+            build/BilibiliTV-*.apk
+            build/BilibiliTV.apk
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "哔哩哔哩 TV ${{ github.ref_name }} (全架构通用版 + 双源防丢 60fps 弹幕)"
+          generate_release_notes: true
+          files: |
+            build/BilibiliTV-*.apk
+            build/BilibiliTV.apk
