@@ -1,0 +1,46 @@
+plugins {
+    id 'java'
+}
+
+repositories {
+    maven { url 'https://dl.google.com/dl/android/maven2/' }
+    maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+    mavenCentral()
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+dependencies {
+    testCompileOnly files('/opt/android-sdk/platforms/android-35/android.jar')
+
+    // Compiled app classes + generated R.class + Media3 & ZXing dependencies
+    testImplementation files('../build/classes')
+    testImplementation files('../libs/zxing-core-3.5.3.jar')
+    testImplementation fileTree(dir: '../libs/media3/jars', include: ['*.jar'])
+    testImplementation fileTree(dir: 'libs', include: ['*.jar'])
+
+    // Official Google AOSP Android 14 + Skia Native Graphics Simulator (Robolectric 4.13)
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.13'
+    testRuntimeOnly 'org.robolectric:android-all-instrumented:14-robolectric-10818077-i6'
+}
+
+test {
+    maxHeapSize = '1536m'
+    systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2'
+    systemProperty 'robolectric.graphicsMode', 'NATIVE'
+    systemProperty 'robolectric.logging', 'stdout'
+    jvmArgs '--add-opens=java.base/java.lang=ALL-UNNAMED',
+            '--add-opens=java.base/java.io=ALL-UNNAMED',
+            '--add-opens=java.base/java.util=ALL-UNNAMED',
+            '--add-opens=java.base/java.net=ALL-UNNAMED',
+            '--add-opens=java.desktop/java.awt.image=ALL-UNNAMED'
+    testLogging {
+        events 'passed', 'failed', 'skipped', 'standardOut', 'standardError'
+        showStandardStreams = true
+        exceptionFormat = 'full'
+    }
+}

@@ -1,0 +1,514 @@
+package tv.bilibili.lite;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.FocusFinder;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import tv.bilibili.lite.model.LiveRoom;
+import tv.bilibili.lite.model.VideoItem;
+import tv.bilibili.lite.ui.Ui;
+import tv.bilibili.lite.ui.page.DynamicPage;
+import tv.bilibili.lite.ui.page.HomePage;
+import tv.bilibili.lite.ui.page.HotPage;
+import tv.bilibili.lite.ui.page.LivePage;
+import tv.bilibili.lite.ui.page.MePage;
+import tv.bilibili.lite.ui.page.PgcPage;
+import tv.bilibili.lite.ui.page.SearchPage;
+import tv.bilibili.lite.ui.page.ShellHost;
+import tv.bilibili.lite.ui.page.ShellPage;
+import tv.bilibili.lite.util.AccountVault;
+import tv.bilibili.lite.util.Async;
+import tv.bilibili.lite.util.Images;
+import tv.bilibili.lite.util.ShareHub;
+import tv.bilibili.lite.util.Store;
+import tv.bilibili.lite.util.Theme;
+
+/**
+ * 哔哩哔哩 TV 主界面：
+ * 顶部七大网页全量分区胶囊导航栏（推荐 / 热门 / 番剧影视 / 直播 / 动态 / 搜索 / 我的）+ 右上角账号快捷入口。
+ */
+public final class MainActivity extends Activity implements ShellHost {
+    private static final int TOP_BAR_H_DP = 58;
+    private static final String[] TAB_NAMES = {"推荐", "热门", "番剧影视", "直播", "动态", "搜索", "我的"};
+    private static final int TAB_HOME = 0, TAB_HOT = 1, TAB_PGC = 2,
+            TAB_LIVE = 3, TAB_DYNAMIC = 4, TAB_SEARCH = 5, TAB_ME = 6;
+
+    private FrameLayout root;
+    private FrameLayout topBar;
+    private LinearLayout tabGroup;
+    private FrameLayout pageHost;
+    private LinearLayout userPill;
+    private ImageView userAvatar;
+    private TextView userLabel;
+
+    private final FrameLayout[] tabViews = new FrameLayout[TAB_NAMES.length];
+    private final TextView[] tabLabels = new TextView[TAB_NAMES.length];
+    private final View[] tabLines = new View[TAB_NAMES.length];
+    private final ShellPage[] pages = new ShellPage[TAB_NAMES.length];
+    private final View[] lastContentFocus = new View[TAB_NAMES.length];
+
+    private int selected = TAB_HOME;
+    private boolean backDown;
+    private long lastBackPressMs;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        App.get().accounts().syncCurrentSessionToVault();
+        // 若本机保存了 2 个及以上账号且本次冷启动未选号，展示「谁在观看？」多账号选择页；否则直接进首页不拦截游客
+        if (savedInstanceState == null && !App.isColdStartPicked() && App.get().accounts().count() >= 2) {
+            startActivity(new Intent(this, AccountPickerActivity.class)
+                    .putExtra(AccountPickerActivity.EXTRA_COLD_START, true));
+            overridePendingTransition(0, 0);
+            finish();
+            return;
+        }
+        App.markColdStartPicked();
+
+        Theme.applyWindow(this);
+        buildShell();
+        int initialTab = savedInstanceState != null ? savedInstanceState.getInt("tab", TAB_HOME) : TAB_HOME;
+        selectTab(initialTab, false);
+        Ui.forceFocus(tabViews[initialTab]);
+        root.post(() -> {
+            if (getCurrentFocus() == null && tabViews[selected] != null) {
+                Ui.forceFocus(tabViews[selected]);
+            }
+        });
+
+        bindLanShareHub();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshUserPill();
+        if (pages[selected] != null) {
+            pages[selected].onShow();
+        }
+        if (getCurrentFocus() == null && tabViews[selected] != null) {
+            Ui.forceFocus(tabViews[selected]);
+        }
+        bindLanShareHub();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && getCurrentFocus() == null && tabViews[selected] != null) {
+            Ui.forceFocus(tabViews[selected]);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        outState.putInt("tab", selected);
+        super.onSaveInstanceState(outState);
+    }
+
+    private void bindLanShareHub() {
+        ShareHub hub = ShareHub.get();
+        if (hub == null) return;
+        hub.setListener(new ShareHub.Listener() {
+            @Override
+            public void onSearchKeyword(String keyword) {
+                if (isFinishing() || isDestroyed()) return;
+                selectTab(TAB_SEARCH, true);
+                if (pages[TAB_SEARCH] instanceof SearchPage) {
+                    ((SearchPage) pages[TAB_SEARCH]).triggerExternalSearch(keyword);
+                }
+                notice("已收到手机搜索：「" + keyword + "」");
+            }
+
+            @Override
+            public void onPlayTarget(Store.ShareEntry entry) {
+                if (isFinishing() || isDestroyed() || entry == null) return;
+                notice("已收到手机投送：" + entry.id);
+                if ("live".equals(entry.targetType)) {
+                    try {
+                        LiveRoom r = new LiveRoom();
+                        r.roomId = Long.parseLong(entry.id);
+                        r.title = entry.title;
+                        LivePlayerActivity.openSingle(MainActivity.this, r);
+                    } catch (Exception ignored) {}
+                } else if ("pgc_ss".equals(entry.targetType)) {
+                    try { PgcDetailActivity.open(MainActivity.this, Long.parseLong(entry.id), 0L, entry.title); } catch (Exception ignored) {}
+                } else if ("pgc_ep".equals(entry.targetType)) {
+                    try { PgcDetailActivity.open(MainActivity.this, 0L, Long.parseLong(entry.id), entry.title); } catch (Exception ignored) {}
+                } else {
+                    VideoItem v = new VideoItem();
+                    if ("av".equals(entry.targetType)) {
+                        try { v.aid = Long.parseLong(entry.id); } catch (Exception ignored) {}
+                    } else {
+                        v.bvid = entry.id;
+                    }
+                    v.title = entry.title;
+                    VideoPlayerActivity.openSingle(MainActivity.this, v);
+                }
+            }
+        });
+    }
+
+    private void buildShell() {
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Ui.BG);
+
+        // 顶部常驻导航栏
+        topBar = new FrameLayout(this);
+        topBar.setBackgroundColor(Ui.BG);
+        Ui.padding(topBar, 38, 0, 38, 0);
+
+        // 左上角 B 站品牌标识
+        LinearLayout brand = Ui.row(this);
+        brand.addView(Ui.brandIcon(this, 32), Ui.lp(Ui.dp(this, 32), Ui.dp(this, 32)));
+        brand.addView(Ui.wordmark(this, 16.5f), Ui.margin(-2, -2, Ui.dp(this, 10), 0, 0, 0));
+        topBar.addView(brand, new FrameLayout.LayoutParams(-2, -2, Gravity.LEFT | Gravity.CENTER_VERTICAL));
+
+        // 居中七大分区胶囊组
+        tabGroup = Ui.row(this);
+        tabGroup.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < TAB_NAMES.length; i++) {
+            final int idx = i;
+            FrameLayout tab = new FrameLayout(this);
+            tab.setId(View.generateViewId());
+            tab.setFocusable(true);
+            tab.setClickable(true);
+            tab.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            Ui.disableDefaultHighlight(tab);
+            Ui.padding(tab, 15, 0, 15, 0);
+
+            TextView label = Ui.text(this, TAB_NAMES[i], 14.5f, Ui.TEXT_2, false);
+            label.setSingleLine(true);
+            label.setGravity(Gravity.CENTER);
+            tab.addView(label, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+
+            View line = new View(this);
+            FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(
+                    Ui.dp(this, 20), Ui.dp(this, 3), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            llp.bottomMargin = Ui.dp(this, 2);
+            tab.addView(line, llp);
+
+            tabViews[i] = tab;
+            tabLabels[i] = label;
+            tabLines[i] = line;
+
+            tab.setOnFocusChangeListener((v, has) -> {
+                if (has && selected != idx) {
+                    selectTab(idx, false);
+                } else {
+                    paintTabs();
+                }
+            });
+            tab.setOnClickListener(v -> {
+                if (selected == idx && pages[idx] != null) {
+                    pages[idx].refresh();
+                    notice("正在刷新「" + TAB_NAMES[idx] + "」…");
+                } else {
+                    selectTab(idx, true);
+                }
+            });
+            tab.setOnKeyListener((v, keyCode, event) -> {
+                if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    enterCurrentPage();
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && idx > 0) {
+                    Ui.forceFocus(tabViews[idx - 1]);
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    if (idx < tabViews.length - 1) Ui.forceFocus(tabViews[idx + 1]);
+                    else Ui.forceFocus(userPill);
+                    return true;
+                }
+                return false;
+            });
+            tabGroup.addView(tab, Ui.margin(-2, Ui.dp(this, 36), i == 0 ? 0 : Ui.dp(this, 6), 0, 0, 0));
+        }
+        topBar.addView(tabGroup, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+
+        // 右上角登录/用户状态胶囊
+        userPill = Ui.row(this);
+        userPill.setFocusable(true);
+        userPill.setClickable(true);
+        Ui.disableDefaultHighlight(userPill);
+        Ui.padding(userPill, 12, 5, 14, 5);
+        userAvatar = new ImageView(this);
+        int avPx = Ui.dp(this, 24);
+        userAvatar.setVisibility(View.GONE);
+        userPill.addView(userAvatar, Ui.margin(avPx, avPx, 0, 0, Ui.dp(this, 7), 0));
+        userLabel = Ui.text(this, "扫码登录", 13f, Ui.TEXT, true);
+        userPill.addView(userLabel);
+        userPill.setOnFocusChangeListener((v, has) -> styleUserPill(has));
+        userPill.setOnClickListener(v -> {
+            if (App.get().api().loggedIn()) {
+                selectTab(TAB_ME, true);
+            } else {
+                openLogin(false);
+            }
+        });
+        userPill.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                    Ui.forceFocus(tabViews[tabViews.length - 1]);
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    enterCurrentPage();
+                    return true;
+                }
+            }
+            return false;
+        });
+        styleUserPill(false);
+        topBar.addView(userPill, new FrameLayout.LayoutParams(-2, Ui.dp(this, 36), Gravity.RIGHT | Gravity.CENTER_VERTICAL));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(Ui.SEPARATOR);
+        topBar.addView(divider, new FrameLayout.LayoutParams(-1, Math.max(1, Ui.dp(this, 1)), Gravity.BOTTOM));
+
+        root.addView(topBar, new FrameLayout.LayoutParams(-1, Ui.dp(this, TOP_BAR_H_DP), Gravity.TOP));
+
+        pageHost = new FrameLayout(this);
+        pageHost.setBackgroundColor(Ui.BG);
+        FrameLayout.LayoutParams phLp = new FrameLayout.LayoutParams(-1, -1);
+        phLp.topMargin = Ui.dp(this, TOP_BAR_H_DP);
+        root.addView(pageHost, phLp);
+
+        root.getViewTreeObserver().addOnGlobalFocusChangeListener((oldF, newF) -> {
+            if (isDescendantOf(pageHost, newF)) {
+                lastContentFocus[selected] = newF;
+            }
+        });
+
+        setContentView(root);
+        refreshUserPill();
+    }
+
+    private void styleUserPill(boolean focused) {
+        if (focused) {
+            userPill.setBackground(Ui.pill(this, Ui.FOCUS_FILL));
+            userLabel.setTextColor(Ui.ON_FOCUS);
+        } else {
+            boolean logged = App.get().api().loggedIn();
+            userPill.setBackground(Ui.roundStroke(this, logged ? Ui.SURFACE_2 : Ui.TINT_PRIMARY, 100,
+                    logged ? Ui.SEPARATOR : 0x66FF6699, 1f));
+            userLabel.setTextColor(logged ? Ui.TEXT : Ui.ACCENT_TEXT);
+        }
+    }
+
+    private void refreshUserPill() {
+        if (userPill == null) return;
+        boolean logged = App.get().api().loggedIn();
+        if (!logged) {
+            userAvatar.setVisibility(View.GONE);
+            userLabel.setText("扫码登录");
+            styleUserPill(userPill.hasFocus());
+            return;
+        }
+        AccountVault.AccountRecord rec = App.get().accounts().activeRecord();
+        if (rec != null) {
+            userLabel.setText(rec.displayName());
+            if (!rec.avatar.isEmpty()) {
+                userAvatar.setVisibility(View.VISIBLE);
+                Images.load(rec.avatar, userAvatar, Ui.dp(this, 24), -1);
+            }
+        } else {
+            userLabel.setText("已登录");
+        }
+        styleUserPill(userPill.hasFocus());
+        if (App.get().api().cachedSelfProfile() == null) {
+            Async.runBg(() -> App.get().api().fetchSelfProfile(), (u, err) -> {
+                if (u != null && !isFinishing()) {
+                    App.get().accounts().updateActiveProfile(u);
+                    userLabel.setText(u.name);
+                    userAvatar.setVisibility(View.VISIBLE);
+                    Images.load(u.fixAvatar(), userAvatar, Ui.dp(this, 24), -1);
+                }
+            });
+        }
+    }
+
+    private void selectTab(int index, boolean focusIntoContent) {
+        if (index < 0 || index >= TAB_NAMES.length) return;
+        selected = index;
+        ShellPage target = ensurePage(index);
+        for (int i = 0; i < pages.length; i++) {
+            if (pages[i] != null) {
+                if (i != index && pages[i].getVisibility() == View.VISIBLE) {
+                    pages[i].onHide();
+                }
+                pages[i].setVisibility(i == index ? View.VISIBLE : View.GONE);
+            }
+        }
+        paintTabs();
+        target.onShow();
+        if (focusIntoContent) {
+            enterCurrentPage();
+        }
+    }
+
+    private void enterCurrentPage() {
+        final int idx = selected;
+        final ShellPage page = pages[idx];
+        if (page == null) return;
+        page.post(() -> {
+            View prev = lastContentFocus[idx];
+            if (prev != null && prev.isShown() && isDescendantOf(page, prev) && Ui.forceFocus(prev)) {
+                return;
+            }
+            page.focusFirst();
+        });
+    }
+
+    private ShellPage ensurePage(int index) {
+        if (pages[index] != null) return pages[index];
+        ShellPage p;
+        switch (index) {
+            case TAB_HOT:     p = new HotPage(this, this); break;
+            case TAB_PGC:     p = new PgcPage(this, this); break;
+            case TAB_LIVE:    p = new LivePage(this, this); break;
+            case TAB_DYNAMIC: p = new DynamicPage(this, this); break;
+            case TAB_SEARCH:  p = new SearchPage(this, this); break;
+            case TAB_ME:      p = new MePage(this, this); break;
+            case TAB_HOME:
+            default:          p = new HomePage(this, this); break;
+        }
+        p.setVisibility(View.GONE);
+        pageHost.addView(p, new FrameLayout.LayoutParams(-1, -1));
+        pages[index] = p;
+        return p;
+    }
+
+    private void paintTabs() {
+        for (int i = 0; i < tabViews.length; i++) {
+            boolean focused = tabViews[i].hasFocus();
+            boolean active = (i == selected);
+            if (focused) {
+                tabViews[i].setBackground(Ui.pill(this, Ui.FOCUS_FILL));
+                tabLabels[i].setTextColor(Ui.ON_FOCUS);
+                tabLabels[i].setTypeface(Typeface.DEFAULT_BOLD);
+                tabLines[i].setVisibility(View.INVISIBLE);
+            } else {
+                tabViews[i].setBackground(null);
+                tabLabels[i].setTextColor(active ? Ui.ACCENT_TEXT : Ui.TEXT_3);
+                tabLabels[i].setTypeface(Typeface.defaultFromStyle(active ? Typeface.BOLD : Typeface.NORMAL));
+                tabLines[i].setBackground(Ui.round(this, Ui.ACCENT_TEXT, 2));
+                tabLines[i].setVisibility(active ? View.VISIBLE : View.INVISIBLE);
+            }
+        }
+    }
+
+    @Override
+    public void focusTopNav() {
+        Ui.forceFocus(tabViews[selected]);
+    }
+
+    @Override
+    public void openLogin(boolean addAccount) {
+        startActivity(new Intent(this, LoginActivity.class)
+                .putExtra(LoginActivity.EXTRA_ADD_ACCOUNT, addAccount));
+    }
+
+    @Override
+    public void openAccountSwitcher() {
+        startActivity(new Intent(this, AccountPickerActivity.class));
+    }
+
+    @Override
+    public void applyThemeInPlace() {
+        final int keepTab = selected;
+        Theme.applyWindow(this);
+        for (int i = 0; i < pages.length; i++) {
+            pages[i] = null;
+            lastContentFocus[i] = null;
+        }
+        buildShell();
+        selectTab(keepTab, true);
+        if (keepTab == TAB_ME && pages[TAB_ME] instanceof MePage) {
+            ((MePage) pages[TAB_ME]).selectSection(4);
+        }
+    }
+
+    @Override
+    public void notice(String message) {
+        Ui.notice(root, message);
+    }
+
+    private View activeFocus() {
+        View cur = getCurrentFocus();
+        return (cur != null || root == null) ? cur : root.findFocus();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int key = event.getKeyCode();
+        // 从内容区最顶行按 ↑ 兜底回到顶部胶囊导航栏
+        if (event.getAction() == KeyEvent.ACTION_DOWN && key == KeyEvent.KEYCODE_DPAD_UP) {
+            View cur = activeFocus();
+            if (cur != null && isDescendantOf(pageHost, cur)) {
+                View next = FocusFinder.getInstance().findNextFocus(pageHost, cur, View.FOCUS_UP);
+                if (next == null) {
+                    focusTopNav();
+                    return true;
+                }
+            }
+        }
+        if (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_ESCAPE || key == KeyEvent.KEYCODE_BUTTON_B) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (event.getRepeatCount() == 0) backDown = true;
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                boolean fire = backDown && !event.isCanceled();
+                backDown = false;
+                if (fire) handleBack();
+                return true;
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private void handleBack() {
+        View cur = activeFocus();
+        if (cur != null && isDescendantOf(pageHost, cur)) {
+            focusTopNav();
+            return;
+        }
+        if (selected != TAB_HOME) {
+            selectTab(TAB_HOME, false);
+            Ui.forceFocus(tabViews[TAB_HOME]);
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - lastBackPressMs < 2000L) {
+            finish();
+        } else {
+            lastBackPressMs = now;
+            notice("再按一次返回键退出 哔哩哔哩 TV");
+        }
+    }
+
+    private static boolean isDescendantOf(View parent, View child) {
+        if (parent == null || child == null) return false;
+        View cur = child;
+        while (cur != null) {
+            if (cur == parent) return true;
+            cur = cur.getParent() instanceof View ? (View) cur.getParent() : null;
+        }
+        return false;
+    }
+}
