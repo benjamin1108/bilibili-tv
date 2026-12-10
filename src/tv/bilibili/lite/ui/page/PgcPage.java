@@ -1,7 +1,13 @@
 package tv.bilibili.lite.ui.page;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.SparseArray;
+import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.View;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -12,27 +18,37 @@ import tv.bilibili.lite.model.PgcSeason;
 import tv.bilibili.lite.ui.IconView;
 import tv.bilibili.lite.ui.Ui;
 import tv.bilibili.lite.ui.widget.CardGrid;
-import tv.bilibili.lite.ui.widget.FocusScrollView;
 import tv.bilibili.lite.util.Async;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 「番剧影视」页：番剧、国创、电影、纪录片、电视剧、综艺全量索引（6 列 3:4 竖版海报大屏展示）。
+ * 「番剧影视」固定视口海报舞台（6×2 竖版海报自适应双行呈现 + 焦点悬停 120ms 自动切分类 + 加载清场）。
  */
 public final class PgcPage extends ShellPage {
     private static final String[] TYPES = {"番剧", "国创", "电影", "纪录片", "电视剧", "综艺"};
     private static final int[] SEASON_TYPES = {1, 4, 2, 3, 5, 7};
 
-    private final FocusScrollView scroll;
     private final TextView[] typeBtns = new TextView[TYPES.length];
     private final ProgressBar spinner;
-    private final TextView statusText;
+    private final TextView pageInfoText;
+    private final FrameLayout emptyHost;
     private final CardGrid grid;
 
-    private final List<PgcSeason> seasons = new ArrayList<>();
+    private TextView emptyRetryBtn;
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private int typeIdx = 0;
+    private int pendingHoverType = -1;
+    private final Runnable commitHoverTypeTask = () -> {
+        if (pendingHoverType >= 0 && pendingHoverType != typeIdx) {
+            selectType(pendingHoverType, false);
+        }
+        pendingHoverType = -1;
+    };
+
+    private final List<PgcSeason> seasons = new ArrayList<>();
+    private final SparseArray<List<PgcSeason>> typeCache = new SparseArray<>();
     private int nextPage = 1;
     private boolean loading;
     private boolean initialized;
@@ -42,45 +58,87 @@ public final class PgcPage extends ShellPage {
         super(c, host);
         setBackgroundColor(Ui.BG);
 
-        scroll = new FocusScrollView(c);
+        grid = new CardGrid(c, CardGrid.MODE_POSTER_3_4);
+        emptyHost = new FrameLayout(c);
+
         LinearLayout col = Ui.column(c);
         col.setClipChildren(false);
         col.setClipToPadding(false);
-        Ui.padding(col, 44, 16, 44, 42);
-        scroll.addView(col, new LayoutParams(-1, -2));
-        addView(scroll, new LayoutParams(-1, -1));
+        Ui.padding(col, 38, 10, 38, 16);
+        addView(col, new LayoutParams(-1, -1));
 
         LinearLayout row = Ui.row(c);
         for (int i = 0; i < TYPES.length; i++) {
             final int idx = i;
             TextView b = Ui.action(c, TYPES[i], i == 0 ? IconView.BANGUMI : -1, i == 0);
+            b.setMinHeight(Ui.dp(c, 36));
+            b.setTextSize(13f);
+            Ui.padding(b, 15, 0, 15, 0);
+            final View.OnFocusChangeListener baseFocus = b.getOnFocusChangeListener();
+            b.setOnFocusChangeListener((v, has) -> {
+                if (baseFocus != null) baseFocus.onFocusChange(v, has);
+                if (has && typeIdx != idx) {
+                    pendingHoverType = idx;
+                    handler.removeCallbacks(commitHoverTypeTask);
+                    handler.postDelayed(commitHoverTypeTask, 120L);
+                }
+            });
             b.setOnClickListener(v -> {
-                typeIdx = idx;
-                for (int k = 0; k < typeBtns.length; k++) Ui.setSelectedState(typeBtns[k], k == typeIdx);
-                load(true);
+                handler.removeCallbacks(commitHoverTypeTask);
+                pendingHoverType = -1;
+                if (typeIdx == idx) refresh();
+                else selectType(idx, false);
             });
             b.setOnKeyListener((v, keyCode, event) -> {
-                if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                    handler.removeCallbacks(commitHoverTypeTask);
+                    pendingHoverType = -1;
                     if (host != null) host.focusTopNav();
                     return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    if (pendingHoverType >= 0 && pendingHoverType != typeIdx) {
+                        handler.removeCallbacks(commitHoverTypeTask);
+                        int target = pendingHoverType;
+                        pendingHoverType = -1;
+                        selectType(target, false);
+                    }
+                    if (grid.getVisibility() == VISIBLE && grid.size() > 0) {
+                        grid.focusFirst();
+                        return true;
+                    }
+                    if (emptyHost.getVisibility() == VISIBLE && emptyRetryBtn != null) {
+                        Ui.forceFocus(emptyRetryBtn);
+                        return true;
+                    }
                 }
                 return false;
             });
             typeBtns[i] = b;
-            row.addView(b, Ui.margin(-2, Ui.dp(c, 40), i == 0 ? 0 : Ui.dp(c, 10), 0, 0, 0));
+            row.addView(b, Ui.margin(-2, Ui.dp(c, 36), i == 0 ? 0 : Ui.dp(c, 8), 0, 0, 0));
         }
-        col.addView(row, Ui.margin(-1, -2, 0, 0, 0, Ui.dp(c, 16)));
 
-        LinearLayout statusRow = Ui.row(c);
+        row.addView(new View(c), Ui.lp(0, 1, 1f));
+
         spinner = new ProgressBar(c);
         spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Ui.PRIMARY));
         spinner.setVisibility(GONE);
-        statusRow.addView(spinner, Ui.margin(Ui.dp(c, 22), Ui.dp(c, 22), 0, 0, Ui.dp(c, 10), 0));
-        statusText = Ui.text(c, "", 13.5f, Ui.TEXT_3, false);
-        statusRow.addView(statusText);
-        col.addView(statusRow, Ui.margin(-1, -2, 0, 0, 0, Ui.dp(c, 8)));
+        row.addView(spinner, Ui.margin(Ui.dp(c, 18), Ui.dp(c, 18), 0, 0, Ui.dp(c, 8), 0));
 
-        grid = new CardGrid(c, CardGrid.MODE_POSTER_3_4);
+        pageInfoText = Ui.text(c, "", 12f, Ui.TEXT_3, true);
+        row.addView(pageInfoText, Ui.lp(-2, -2));
+
+        col.addView(row, Ui.margin(-1, -2, 0, 0, 0, Ui.dp(c, 14)));
+
+        FrameLayout stageFrame = new FrameLayout(c);
+        stageFrame.setClipChildren(false);
+        stageFrame.setClipToPadding(false);
+        col.addView(stageFrame, Ui.lp(-1, 0, 1f));
+
+        emptyHost.setVisibility(GONE);
+        stageFrame.addView(emptyHost, new FrameLayout.LayoutParams(-1, -1));
+
         grid.setOnPick((card, index) -> {
             if (card.payload instanceof PgcSeason) {
                 PgcSeason s = (PgcSeason) card.payload;
@@ -90,7 +148,52 @@ public final class PgcPage extends ShellPage {
         grid.setOnNearEnd(() -> {
             if (!loading && nextPage <= 6) load(false);
         });
-        col.addView(grid, Ui.lp(-1, -2));
+        grid.setOnExitTop(() -> Ui.forceFocus(typeBtns[typeIdx]));
+        grid.setOnViewportChange((curPage, totalPages, totalItems) -> {
+            if (!loading && totalItems > 0) pageInfoText.setText(TYPES[typeIdx] + " · " + curPage + "/" + totalPages + " 页");
+        });
+        stageFrame.addView(grid, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void selectType(int idx, boolean force) {
+        typeIdx = idx;
+        for (int k = 0; k < typeBtns.length; k++) Ui.setSelectedState(typeBtns[k], k == typeIdx);
+        List<PgcSeason> cached = force ? null : typeCache.get(idx);
+        if (cached != null && !cached.isEmpty()) {
+            reqVersion++;
+            loading = false;
+            spinner.setVisibility(GONE);
+            emptyHost.setVisibility(GONE);
+            grid.setVisibility(VISIBLE);
+            seasons.clear();
+            seasons.addAll(cached);
+            List<CardGrid.Card> cards = new ArrayList<>(cached.size());
+            for (PgcSeason s : cached) cards.add(CardGrid.Card.fromPgc(s));
+            grid.setData(cards);
+            return;
+        }
+        load(true);
+    }
+
+    private void showErrorState() {
+        emptyHost.removeAllViews();
+        TextView[] holder = new TextView[1];
+        LinearLayout card = Ui.emptyStateCard(getContext(), IconView.BANGUMI,
+                "「" + TYPES[typeIdx] + "」加载失败",
+                "请检查网络连接后按确认键重试", "重新加载", IconView.REFRESH, () -> load(true), holder);
+        emptyRetryBtn = holder[0];
+        if (emptyRetryBtn != null) {
+            emptyRetryBtn.setOnKeyListener((v, keyCode, event) -> {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                    Ui.forceFocus(typeBtns[typeIdx]);
+                    return true;
+                }
+                return false;
+            });
+        }
+        emptyHost.addView(card, new FrameLayout.LayoutParams(Ui.dp(getContext(), 430), -2, Gravity.CENTER));
+        emptyHost.setVisibility(VISIBLE);
+        grid.setVisibility(GONE);
     }
 
     @Override
@@ -98,12 +201,20 @@ public final class PgcPage extends ShellPage {
         if (!initialized) {
             initialized = true;
             load(true);
+        } else {
+            grid.refreshProgress();
         }
     }
 
     @Override
+    public void onHide() {
+        handler.removeCallbacks(commitHoverTypeTask);
+        pendingHoverType = -1;
+    }
+
+    @Override
     public void refresh() {
-        scroll.smoothScrollTo(0, 0);
+        typeCache.remove(typeIdx);
         load(true);
     }
 
@@ -111,21 +222,33 @@ public final class PgcPage extends ShellPage {
         if (loading && !reset) return;
         loading = true;
         final int ver = ++reqVersion;
-        if (reset) nextPage = 1;
+        final int targetType = typeIdx;
+        if (reset) {
+            nextPage = 1;
+            seasons.clear();
+            grid.clear();
+            emptyHost.setVisibility(GONE);
+            grid.setVisibility(VISIBLE);
+            pageInfoText.setText("正在加载" + TYPES[targetType] + "…");
+        }
         spinner.setVisibility(VISIBLE);
-        statusText.setText("正在加载" + TYPES[typeIdx] + "…");
 
-        final int st = SEASON_TYPES[typeIdx];
+        final int st = SEASON_TYPES[targetType];
         final int page = nextPage;
         Async.run(() -> App.get().api().pgcIndex(st, page), (list, err) -> {
             if (ver != reqVersion) return;
             loading = false;
             spinner.setVisibility(GONE);
             if (list == null || list.isEmpty()) {
-                if (reset) statusText.setText("暂无剧集数据");
+                if (reset && seasons.isEmpty()) {
+                    pageInfoText.setText("");
+                    showErrorState();
+                }
                 return;
             }
             nextPage++;
+            emptyHost.setVisibility(GONE);
+            grid.setVisibility(VISIBLE);
             List<CardGrid.Card> cards = new ArrayList<>(list.size());
             for (PgcSeason s : list) cards.add(CardGrid.Card.fromPgc(s));
             if (reset) {
@@ -136,13 +259,14 @@ public final class PgcPage extends ShellPage {
                 seasons.addAll(list);
                 grid.append(cards);
             }
-            statusText.setText(TYPES[typeIdx] + " · 按最高追番热度排序 · 已加载 " + seasons.size() + " 部");
+            typeCache.put(targetType, new ArrayList<>(seasons));
         });
     }
 
     @Override
     public boolean focusFirst() {
-        if (grid.size() > 0 && grid.focusFirst()) return true;
+        if (grid.getVisibility() == VISIBLE && grid.size() > 0 && grid.focusFirst()) return true;
+        if (emptyHost.getVisibility() == VISIBLE && emptyRetryBtn != null) return Ui.forceFocus(emptyRetryBtn);
         return Ui.forceFocus(typeBtns[typeIdx]);
     }
 }

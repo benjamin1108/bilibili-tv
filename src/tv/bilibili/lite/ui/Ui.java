@@ -237,19 +237,53 @@ public final class Ui {
     }
 
     private static final class ActionText extends TextView {
+        private boolean centerUnit = true;
+
         ActionText(Context c) { super(c); }
+
         @Override public void setTextColor(int color) {
             super.setTextColor(color);
             tintIcons(this, color);
         }
+
+        @Override public void setGravity(int gravity) {
+            int hMask = gravity & Gravity.HORIZONTAL_GRAVITY_MASK;
+            if (hMask == Gravity.LEFT || hMask == Gravity.START) {
+                centerUnit = false;
+                super.setGravity(gravity);
+            } else {
+                centerUnit = true;
+                Drawable[] d = getCompoundDrawables();
+                if (d != null && d[0] != null) {
+                    super.setGravity((gravity & ~Gravity.HORIZONTAL_GRAVITY_MASK) | Gravity.LEFT | Gravity.CENTER_VERTICAL);
+                } else {
+                    super.setGravity((gravity & ~Gravity.HORIZONTAL_GRAVITY_MASK) | Gravity.CENTER_HORIZONTAL | Gravity.CENTER_VERTICAL);
+                }
+            }
+        }
+
+        @Override public void setCompoundDrawables(Drawable left, Drawable top, Drawable right, Drawable bottom) {
+            super.setCompoundDrawables(left, top, right, bottom);
+            if (centerUnit) {
+                if (left != null) {
+                    super.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+                } else {
+                    super.setGravity(Gravity.CENTER);
+                }
+            }
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             Drawable[] d = getCompoundDrawables();
-            if (d[0] != null && getText() != null) {
-                float tw = getPaint().measureText(getText().toString());
-                float content = d[0].getIntrinsicWidth() + getCompoundDrawablePadding() + tw;
+            if (centerUnit && d[0] != null && getText() != null) {
+                CharSequence cs = getText();
+                float tw = getPaint().measureText(cs, 0, cs.length());
                 float avail = getWidth() - getPaddingLeft() - getPaddingRight();
+                float iconSpan = d[0].getBounds().width() + getCompoundDrawablePadding();
+                float usedText = Math.min(tw, Math.max(0f, avail - iconSpan));
+                float content = iconSpan + usedText;
                 float shift = Math.max(0f, (avail - content) / 2f);
-                if (shift > 0f && (getGravity() & Gravity.HORIZONTAL_GRAVITY_MASK) == Gravity.CENTER_HORIZONTAL) {
+                if (shift > 0.5f) {
                     canvas.save();
                     canvas.translate(shift, 0);
                     super.onDraw(canvas);
@@ -263,11 +297,14 @@ public final class Ui {
 
     public static void buttonState(TextView view, boolean focused, boolean selected) {
         Context c = view.getContext();
-        view.setBackground(pill(c, focused ? FOCUS_FILL : selected ? TINT_PRIMARY : FILL_2));
-        int fg = focused ? ON_FOCUS : selected ? ACCENT_TEXT : TEXT;
+        view.setBackground(focused
+                ? pill(c, FOCUS_FILL)
+                : (selected ? roundStroke(c, TINT_PRIMARY, 100, 0x66FF6699, 1f) : pill(c, FILL_2)));
+        int fg = focused ? ON_FOCUS : selected ? ACCENT_TEXT : TEXT_2;
         view.setTextColor(fg);
         tintIcons(view, fg);
-        view.setTypeface(Typeface.defaultFromStyle(focused || selected ? Typeface.BOLD : Typeface.NORMAL));
+        view.getPaint().setFakeBoldText(focused || selected);
+        view.invalidate();
     }
 
     public static void overlayPillState(TextView view, boolean focused, boolean active) {
@@ -276,15 +313,16 @@ public final class Ui {
             view.setBackground(pill(c, BILI_PINK));
             view.setTextColor(0xFF18060D);
             tintIcons(view, 0xFF18060D);
-            view.setTypeface(Typeface.defaultFromStyle(Typeface.BOLD));
+            view.getPaint().setFakeBoldText(true);
         } else {
-            view.setBackground(roundStroke(c, active ? 0x38FF6699 : 0x85131722, 100,
-                    active ? 0xAAFF6699 : 0x36FFFFFF, 1f));
+            view.setBackground(roundStroke(c, active ? 0x38FF6699 : 0xCC121620, 100,
+                    active ? 0xAAFF6699 : 0x30FFFFFF, 1f));
             int fg = active ? 0xFFFF88B2 : 0xFFF4F6FA;
             view.setTextColor(fg);
             tintIcons(view, fg);
-            view.setTypeface(Typeface.defaultFromStyle(active ? Typeface.BOLD : Typeface.NORMAL));
+            view.getPaint().setFakeBoldText(active);
         }
+        view.invalidate();
     }
 
     public static TextView action(Context c, String label, int iconType, boolean selected) {
@@ -294,7 +332,7 @@ public final class Ui {
         v.setIncludeFontPadding(false);
         v.setSingleLine(true);
         v.setEllipsize(TextUtils.TruncateAt.END);
-        v.setGravity(Gravity.CENTER_VERTICAL);
+        v.setGravity(Gravity.CENTER);
         v.setFocusable(true);
         v.setClickable(true);
         disableDefaultHighlight(v);
@@ -319,7 +357,7 @@ public final class Ui {
         v.setTextSize(13.5f);
         v.setIncludeFontPadding(false);
         v.setSingleLine(true);
-        v.setGravity(Gravity.CENTER_VERTICAL);
+        v.setGravity(Gravity.CENTER);
         v.setFocusable(true);
         v.setClickable(true);
         disableDefaultHighlight(v);
@@ -472,6 +510,51 @@ public final class Ui {
             }
             return true;
         });
+    }
+
+    /**
+     * 统一的居中空状态 / 登录引导卡片组件（彻底杜绝文字偏左、全屏空黑框或按钮偏移）。
+     */
+    public static LinearLayout emptyStateCard(Context c, int iconType, String title,
+                                              String desc, String actionLabel,
+                                              int actionIcon, Runnable onAction,
+                                              TextView[] outActionBtn) {
+        LinearLayout card = column(c);
+        card.setGravity(Gravity.CENTER);
+        card.setBackground(roundStroke(c, SURFACE, 20, SEPARATOR, 1f));
+        padding(card, 38, 32, 38, 32);
+
+        if (iconType >= 0) {
+            int circlePx = dp(c, 54);
+            FrameLayout badge = new FrameLayout(c);
+            badge.setBackground(roundStroke(c, TINT_PRIMARY, 100, 0x44FF6699, 1f));
+            IconView iv = new IconView(c, iconType, 25);
+            iv.setColor(BILI_PINK);
+            badge.addView(iv, new FrameLayout.LayoutParams(dp(c, 25), dp(c, 25), Gravity.CENTER));
+            card.addView(badge, margin(circlePx, circlePx, 0, 0, 0, dp(c, 16)));
+        }
+
+        TextView titleTv = bold(c, title, 18.5f, TEXT);
+        titleTv.setGravity(Gravity.CENTER);
+        card.addView(titleTv, lp(-2, -2));
+
+        if (desc != null && !desc.isEmpty()) {
+            TextView descTv = text(c, desc, 13f, TEXT_3, false);
+            descTv.setGravity(Gravity.CENTER);
+            descTv.setMaxWidth(dp(c, 390));
+            card.addView(descTv, margin(-2, -2, 0, dp(c, 8), 0, dp(c, actionLabel != null ? 20 : 0)));
+        }
+
+        if (actionLabel != null && !actionLabel.isEmpty()) {
+            TextView btn = action(c, actionLabel, actionIcon, true);
+            btn.setMinHeight(dp(c, 42));
+            btn.setMinWidth(dp(c, 168));
+            padding(btn, 22, 0, 22, 0);
+            if (onAction != null) btn.setOnClickListener(v -> onAction.run());
+            card.addView(btn, lp(-2, dp(c, 42)));
+            if (outActionBtn != null && outActionBtn.length > 0) outActionBtn[0] = btn;
+        }
+        return card;
     }
 
     public static LinearLayout column(Context c) {

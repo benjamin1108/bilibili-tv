@@ -7,13 +7,12 @@ import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.SurfaceView;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -44,6 +43,7 @@ import tv.bilibili.lite.ui.CommentDrawerView;
 import tv.bilibili.lite.ui.IconView;
 import tv.bilibili.lite.ui.SeekLine;
 import tv.bilibili.lite.ui.Ui;
+import tv.bilibili.lite.ui.widget.FocusScrollView;
 import tv.bilibili.lite.ui.widget.ShareDialog;
 import tv.bilibili.lite.ui.widget.TvDialog;
 import tv.bilibili.lite.util.Async;
@@ -57,19 +57,23 @@ import tv.bilibili.lite.util.VideoCache;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 16:9 影院级原生 DASH 播放器 + 双源防丢 60fps 弹幕引擎：
- * - Media3 ExoPlayer 音视频分离流无损合并（MergingMediaSource + SimpleCache 固定键值缓存 + 多 CDN/编码自动容灾）；
- * - 双源弹幕（Protobuf 分片预取 + XML 无头 deflate 全量兜底）+ 500ms 弹幕健康巡检守护协程，彻底根除丢弹幕；
- * - 深度遥控器适配：左右快进退、长按右键 2.0x 临时倍速、上键一键开关弹幕、长按确认键一键三连、菜单键快捷弹幕与画质面板、选集/合集/相关推荐无缝连播。
+ * 极简分层影院级 DASH 播放器 + 60fps 双源弹幕引擎：
+ * - 沉浸全屏手势：上下键 ↑/↓ 秒切上一条/下一条视频（无限续接分P/合集/相关推荐/推荐流，并后台预热下一条 CID）；
+ *   左右键 ←/→ 累加防抖快进退（仅浮现轻量进度胶囊，不遮挡画面）；长按右键 → 2.0x 临时倍速；
+ *   短按 OK 暂停并唤起 7 键一屏主控舱（再按 OK 立即续播并收起），长按 OK / 菜单键不暂停唤起主控舱；
+ * - 零横向滚动主控舱：7 个高优控制胶囊一屏完整排布，选集/播放队列独立为右侧抽屉，低频项归纳进「更多」面板；
+ * - 全链路毫秒级播放记忆：内存 2 秒高频快照 + STATE_READY 二次精准 Seek 校验，彻底解决 DASH 分离流续播归零。
  */
 public final class VideoPlayerActivity extends Activity {
     private static final float[] SPEED_VALUES = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
     private static final String[] SPEED_LABELS = {"0.5x", "0.75x", "1.0x 正常", "1.25x", "1.5x", "2.0x"};
-    private static final long OSD_TIMEOUT_MS = 5200L;
+    private static final long OSD_TIMEOUT_MS = 5500L;
 
     private static List<VideoItem> handoffPlaylist;
     private static int handoffIndex;
@@ -80,10 +84,20 @@ public final class VideoPlayerActivity extends Activity {
     private ImageView coverMask;
     private BiliDanmakuView danmakuView;
     private ProgressBar bufferingSpinner;
-    private View pauseBadge;
     private TextView speedBoostBadge;
 
-    // 顶部与底部影院 OSD 浮层
+    // 轻量起播/切台顶部信息横幅（不抢焦点、不弹底栏）
+    private LinearLayout briefTopBanner;
+    private TextView briefTitleText;
+    private TextView briefSubText;
+    private TextView briefBadgeText;
+
+    // 轻量左右快进退迷你进度浮层（不抢焦点）
+    private LinearLayout miniScrubBox;
+    private SeekLine miniSeekLine;
+    private TextView miniScrubLabel;
+
+    // 一屏 7 键影院主控舱（零横向滚动）
     private FrameLayout osdLayer;
     private TextView topTitleText;
     private TextView topMetaText;
@@ -94,22 +108,19 @@ public final class VideoPlayerActivity extends Activity {
     private TextView timeLabel;
 
     private TextView playPauseBtn;
-    private TextView likeBtn;
-    private TextView coinBtn;
-    private TextView favBtn;
     private TextView dmToggleBtn;
-    private TextView dmSettingBtn;
+    private TextView queueBtn;
     private TextView qualityBtn;
-    private TextView speedBtn;
-    private TextView episodeBtn;
+    private TextView engageBtn;
     private TextView commentBtn;
-    private TextView upSpaceBtn;
-    private TextView nextBtn;
-    private TextView shareBtn;
+    private TextView moreBtn;
 
-    private LinearLayout shelfSection;
-    private TextView shelfTitle;
-    private LinearLayout shelfRow;
+    // 右侧选集 / 播放队列抽屉 & 评论抽屉
+    private FrameLayout queueDrawer;
+    private TextView queueDrawerTitle;
+    private LinearLayout queueDrawerTabs;
+    private LinearLayout queueDrawerList;
+    private int queueDrawerMode = 0; // 0=当前播放队列/合集, 1=分P, 2=相关推荐
 
     private CommentDrawerView commentDrawer;
 
@@ -124,26 +135,49 @@ public final class VideoPlayerActivity extends Activity {
     private int candidateIdx = 0;
     private DanmakuRepository.Timeline activeTimeline;
     private final List<VideoItem> relatedList = new ArrayList<>();
+    private boolean fetchingMoreFeed;
 
     private final AtomicLong transferredBytes = new AtomicLong();
     private long lastWatchdogBytes;
     private int stallTicks;
+    private int watchdogTicks;
     private int targetQn;
     private float normalSpeed = 1.0f;
+
     private boolean holdingFastForward;
     private boolean okKeyDown;
     private boolean okLongHandled;
     private boolean rightKeyDown;
     private boolean backDown;
     private boolean osdVisible;
+    private boolean pausedByUser;
+    private VideoItem mediaBoundVideo;
+    private boolean mediaReadyForSave;
     private int playGeneration;
-    private long lastHistoryReportSec = -1L;
+    private long lastDiskSaveSec = -1L;
+    private long lastSwitchVideoMs;
+
+    // DASH 起播二次精准续播校验
+    private long pendingResumeSeekMs = 0L;
+    private boolean resumeToastShown = false;
+
+    // 累加防抖快进退状态
+    private long pendingScrubTargetMs = -1L;
+    private long pendingScrubOriginMs = -1L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable hideOsdTask = this::hideOsd;
+    private final Runnable hideBriefBannerTask = () -> Ui.fadeOut(briefTopBanner, 180);
+    private final Runnable hideMiniScrubTask = () -> Ui.fadeOut(miniScrubBox, 160);
     private final Runnable holdRightBoostTask = this::activateTempSpeedBoost;
+    private final Runnable holdOkMenuTask = () -> {
+        if (okKeyDown && !okLongHandled && !osdVisible) {
+            okLongHandled = true;
+            showOsd(true);
+        }
+    };
+    private final Runnable commitScrubTask = this::commitAccumulatedScrub;
 
-    /** 500ms 核心巡检守护：同步进度条、预取后续弹幕分片、唤醒弹幕 VSYNC 渲染循环、检测死链自动换源。 */
     private final Runnable playerAndDanmakuWatchdog = new Runnable() {
         @Override
         public void run() {
@@ -205,10 +239,9 @@ public final class VideoPlayerActivity extends Activity {
 
         coverMask = new ImageView(this);
         coverMask.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        coverMask.setAlpha(0.35f);
+        coverMask.setAlpha(0.32f);
         root.addView(coverMask, new FrameLayout.LayoutParams(-1, -1));
 
-        // 60fps 硬件加速弹幕层
         danmakuView = new BiliDanmakuView(this);
         danmakuView.setClock(new BiliDanmakuView.Clock() {
             @Override public long positionMs() { return player != null ? Math.max(0L, player.getCurrentPosition()) : 0L; }
@@ -220,43 +253,85 @@ public final class VideoPlayerActivity extends Activity {
         bufferingSpinner = new ProgressBar(this);
         bufferingSpinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Ui.BILI_PINK));
         root.addView(bufferingSpinner, new FrameLayout.LayoutParams(
-                Ui.dp(this, 42), Ui.dp(this, 42), Gravity.CENTER));
+                Ui.dp(this, 40), Ui.dp(this, 40), Gravity.CENTER));
 
-        pauseBadge = Ui.pauseIndicator(this);
-        root.addView(pauseBadge, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
-
-        // 长按右键 2.0x 倍速快进胶囊提示
-        speedBoostBadge = Ui.bold(this, "▶▶ 2.0x 倍速快进中", 14f, 0xFF18060D);
+        speedBoostBadge = Ui.bold(this, "▶▶ 2.0x 倍速快进中", 13.5f, 0xFF18060D);
         speedBoostBadge.setBackground(Ui.pill(this, Ui.BILI_PINK));
-        Ui.padding(speedBoostBadge, 18, 8, 18, 8);
+        Ui.padding(speedBoostBadge, 18, 7, 18, 7);
         speedBoostBadge.setVisibility(View.GONE);
         FrameLayout.LayoutParams sblp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        sblp.topMargin = Ui.dp(this, 26);
+        sblp.topMargin = Ui.dp(this, 24);
         root.addView(speedBoostBadge, sblp);
 
+        buildBriefTopBanner();
+        buildMiniScrubHud();
         buildOsdLayer();
+        buildQueueDrawer();
 
         commentDrawer = new CommentDrawerView(this);
         commentDrawer.setOnClose(() -> {
-            if (osdVisible && commentBtn != null) commentBtn.requestFocus();
+            if (osdVisible && commentBtn != null) Ui.forceFocus(commentBtn);
         });
         root.addView(commentDrawer, new FrameLayout.LayoutParams(-1, -1));
 
         setContentView(root);
     }
 
+    private void buildBriefTopBanner() {
+        briefTopBanner = Ui.column(this);
+        briefTopBanner.setBackground(Ui.scrimTop());
+        Ui.padding(briefTopBanner, 38, 20, 38, 26);
+        briefTopBanner.setVisibility(View.GONE);
+
+        LinearLayout row = Ui.row(this);
+        briefTitleText = Ui.ellipsis(this, "", 18.5f, Ui.VIDEO_TEXT, 1);
+        briefTitleText.getPaint().setFakeBoldText(true);
+        row.addView(briefTitleText, Ui.lp(0, -2, 1f));
+
+        briefBadgeText = Ui.text(this, "", 11.5f, 0xFF18060D, true);
+        briefBadgeText.setBackground(Ui.pill(this, Ui.BILI_PINK));
+        Ui.padding(briefBadgeText, 10, 3, 10, 3);
+        row.addView(briefBadgeText, Ui.margin(-2, -2, Ui.dp(this, 12), 0, 0, 0));
+        briefTopBanner.addView(row);
+
+        briefSubText = Ui.ellipsis(this, "", 12f, 0xCCD5DCE6, 1);
+        briefTopBanner.addView(briefSubText, Ui.margin(-1, -2, 0, Ui.dp(this, 5), 0, 0));
+
+        root.addView(briefTopBanner, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+    }
+
+    private void buildMiniScrubHud() {
+        miniScrubBox = Ui.row(this);
+        miniScrubBox.setBackground(Ui.roundStroke(this, 0xE6121621, 16, 0x38FFFFFF, 1f));
+        Ui.padding(miniScrubBox, 22, 12, 22, 12);
+        miniScrubBox.setVisibility(View.GONE);
+
+        miniSeekLine = new SeekLine(this);
+        miniSeekLine.setFocusable(false);
+        miniSeekLine.setClickable(false);
+        miniScrubBox.addView(miniSeekLine, Ui.lp(0, Ui.dp(this, 18), 1f));
+
+        miniScrubLabel = Ui.bold(this, "00:00 / 00:00", 13.5f, Ui.VIDEO_TEXT);
+        miniScrubBox.addView(miniScrubLabel, Ui.margin(-2, -2, Ui.dp(this, 14), 0, 0, 0));
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 560), -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        lp.bottomMargin = Ui.dp(this, 32);
+        root.addView(miniScrubBox, lp);
+    }
+
     private void buildOsdLayer() {
         osdLayer = new FrameLayout(this);
         osdLayer.setVisibility(View.GONE);
 
-        // 顶部信息遮罩
+        // 顶部信息栏
         LinearLayout topBox = Ui.column(this);
         topBox.setBackground(Ui.scrimTop());
         Ui.padding(topBox, 38, 22, 38, 28);
 
         LinearLayout titleRow = Ui.row(this);
-        topTitleText = Ui.ellipsis(this, "", 19.5f, Ui.VIDEO_TEXT, 1);
-        topTitleText.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        topTitleText = Ui.ellipsis(this, "", 19f, Ui.VIDEO_TEXT, 1);
+        topTitleText.getPaint().setFakeBoldText(true);
         titleRow.addView(topTitleText, Ui.lp(0, -2, 1f));
 
         topStreamBadge = Ui.text(this, "1080P", 12f, 0xFF18060D, true);
@@ -270,69 +345,83 @@ public final class VideoPlayerActivity extends Activity {
         titleRow.addView(topDanmakuBadge, Ui.margin(-2, -2, Ui.dp(this, 8), 0, 0, 0));
         topBox.addView(titleRow);
 
-        topMetaText = Ui.text(this, "", 12.5f, 0xCCD5DCE6, false);
+        topMetaText = Ui.ellipsis(this, "", 12.5f, 0xCCD5DCE6, 1);
         topBox.addView(topMetaText, Ui.margin(-1, -2, 0, Ui.dp(this, 6), 0, 0));
         osdLayer.addView(topBox, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
-        // 底部控制面板
+        // 底部极简影院主控舱（单行 7 键，彻底告别横向滚动与多层抽屉堆叠）
         LinearLayout bottomBox = Ui.column(this);
         bottomBox.setBackground(Ui.scrimBottom());
-        Ui.padding(bottomBox, 34, 26, 34, 22);
+        Ui.padding(bottomBox, 38, 28, 38, 24);
 
-        // 进度条行
         LinearLayout seekRow = Ui.row(this);
         seekLine = new SeekLine(this);
         seekLine.setOnSeek(deltaSec -> {
-            stepSeek(deltaSec * 1000L);
+            stepSeekImmediate(deltaSec * 1000L);
             bumpOsdTimer();
         });
-        seekRow.addView(seekLine, Ui.lp(0, Ui.dp(this, 26), 1f));
+        seekLine.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                    hideOsd();
+                    if (pausedByUser && player != null) {
+                        pausedByUser = false;
+                        player.setPlayWhenReady(true);
+                    }
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    Ui.forceFocus(playPauseBtn);
+                    return true;
+                }
+            }
+            return false;
+        });
+        seekRow.addView(seekLine, Ui.lp(0, Ui.dp(this, 24), 1f));
         timeLabel = Ui.bold(this, "00:00 / 00:00", 13.5f, Ui.VIDEO_TEXT);
         seekRow.addView(timeLabel, Ui.margin(-2, -2, Ui.dp(this, 14), 0, 0, 0));
-        bottomBox.addView(seekRow, Ui.margin(-1, -2, 0, 0, 0, Ui.dp(this, 10)));
+        bottomBox.addView(seekRow, Ui.margin(-1, -2, 0, 0, 0, Ui.dp(this, 12)));
 
-        // 功能胶囊按钮横栏
-        HorizontalScrollView actionScroll = new HorizontalScrollView(this);
-        actionScroll.setHorizontalScrollBarEnabled(false);
-        actionScroll.setClipToPadding(false);
         LinearLayout actions = Ui.row(this);
 
         playPauseBtn = Ui.overlayAction(this, "暂停", IconView.PAUSE, false);
-        playPauseBtn.setOnClickListener(v -> { togglePlayPause(); bumpOsdTimer(); });
+        playPauseBtn.setOnClickListener(v -> {
+            boolean wasPlaying = player != null && player.isPlaying();
+            if (wasPlaying) {
+                pausedByUser = true;
+                player.setPlayWhenReady(false);
+                bumpOsdTimer();
+            } else {
+                pausedByUser = false;
+                if (player != null) player.setPlayWhenReady(true);
+                hideOsd();
+            }
+        });
+        bindDockKeyNav(playPauseBtn);
         actions.addView(playPauseBtn, Ui.lp(-2, Ui.dp(this, 40)));
-
-        likeBtn = Ui.overlayAction(this, "点赞", IconView.THUMB_UP, false);
-        likeBtn.setOnClickListener(v -> doLike());
-        actions.addView(likeBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
-
-        coinBtn = Ui.overlayAction(this, "投币/三连", IconView.COIN, false);
-        coinBtn.setOnClickListener(v -> openCoinOrTripleDialog());
-        actions.addView(coinBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
-
-        favBtn = Ui.overlayAction(this, "收藏", IconView.STAR, false);
-        favBtn.setOnClickListener(v -> openFavDialog());
-        actions.addView(favBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
 
         dmToggleBtn = Ui.overlayAction(this, "弹幕: 开", IconView.DANMAKU_ON, App.get().store().danmakuOn());
         dmToggleBtn.setOnClickListener(v -> { toggleDanmakuQuick(); bumpOsdTimer(); });
-        actions.addView(dmToggleBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
+        bindDockKeyNav(dmToggleBtn);
+        actions.addView(dmToggleBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 10), 0, 0, 0));
 
-        dmSettingBtn = Ui.overlayAction(this, "弹幕设置", IconView.SETTING, false);
-        dmSettingBtn.setOnClickListener(v -> openDanmakuSettingsDialog());
-        actions.addView(dmSettingBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
+        queueBtn = Ui.overlayAction(this, "选集/队列", IconView.EPISODES, false);
+        queueBtn.setOnClickListener(v -> {
+            hideOsd();
+            openQueueDrawer();
+        });
+        bindDockKeyNav(queueBtn);
+        actions.addView(queueBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 10), 0, 0, 0));
 
         qualityBtn = Ui.overlayAction(this, "清晰度", IconView.QUALITY, false);
         qualityBtn.setOnClickListener(v -> openQualityDialog());
-        actions.addView(qualityBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
+        bindDockKeyNav(qualityBtn);
+        actions.addView(qualityBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 10), 0, 0, 0));
 
-        speedBtn = Ui.overlayAction(this, "倍速", IconView.SPEED, false);
-        speedBtn.setOnClickListener(v -> openSpeedDialog());
-        actions.addView(speedBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
-
-        episodeBtn = Ui.overlayAction(this, "选集", IconView.EPISODES, false);
-        episodeBtn.setVisibility(View.GONE);
-        episodeBtn.setOnClickListener(v -> openEpisodesDialog());
-        actions.addView(episodeBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
+        engageBtn = Ui.overlayAction(this, "点赞·三连", IconView.THUMB_UP, false);
+        engageBtn.setOnClickListener(v -> openEngagementDialog());
+        bindDockKeyNav(engageBtn);
+        actions.addView(engageBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 10), 0, 0, 0));
 
         commentBtn = Ui.overlayAction(this, "评论", IconView.COMMENT, false);
         commentBtn.setOnClickListener(v -> {
@@ -341,54 +430,224 @@ public final class VideoPlayerActivity extends Activity {
                 commentDrawer.open(currentVideo.aid, currentVideo.replyCount);
             }
         });
-        actions.addView(commentBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
+        bindDockKeyNav(commentBtn);
+        actions.addView(commentBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 10), 0, 0, 0));
 
-        upSpaceBtn = Ui.overlayAction(this, "UP主", IconView.USER, false);
-        upSpaceBtn.setOnClickListener(v -> {
-            if (currentVideo != null && currentVideo.authorMid > 0) {
-                UpSpaceActivity.open(this, currentVideo.authorMid, currentVideo.authorName, currentVideo.authorAvatar);
-            }
-        });
-        actions.addView(upSpaceBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
+        moreBtn = Ui.overlayAction(this, "更多", IconView.SETTING, false);
+        moreBtn.setOnClickListener(v -> openMoreSettingsSheet());
+        bindDockKeyNav(moreBtn);
+        actions.addView(moreBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 10), 0, 0, 0));
 
-        nextBtn = Ui.overlayAction(this, "下一集", IconView.FAST_FORWARD, false);
-        nextBtn.setOnClickListener(v -> playNextInQueue(true));
-        actions.addView(nextBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
-
-        shareBtn = Ui.overlayAction(this, "分享", IconView.SHARE, false);
-        shareBtn.setOnClickListener(v -> {
-            if (currentVideo == null) return;
-            String url = currentVideo.isPgc && currentVideo.epId > 0
-                    ? ("https://www.bilibili.com/bangumi/play/ep" + currentVideo.epId)
-                    : ("https://www.bilibili.com/video/" + (currentVideo.bvid.isEmpty() ? ("av" + currentVideo.aid) : currentVideo.bvid));
-            ShareDialog.show(this, currentVideo.title, url, url);
-        });
-        actions.addView(shareBtn, Ui.margin(-2, Ui.dp(this, 40), Ui.dp(this, 8), 0, 0, 0));
-
-        actionScroll.addView(actions);
-        bottomBox.addView(actionScroll);
-
-        // 底部快捷选集 / 相关推荐抽屉轨
-        shelfSection = Ui.column(this);
-        shelfSection.setVisibility(View.GONE);
-        shelfTitle = Ui.bold(this, "相关推荐", 13f, 0xCCFFFFFF);
-        shelfSection.addView(shelfTitle, Ui.margin(-2, -2, 0, Ui.dp(this, 12), 0, Ui.dp(this, 6)));
-        HorizontalScrollView shelfScroll = new HorizontalScrollView(this);
-        shelfScroll.setHorizontalScrollBarEnabled(false);
-        shelfRow = Ui.row(this);
-        shelfScroll.addView(shelfRow);
-        shelfSection.addView(shelfScroll);
-        bottomBox.addView(shelfSection);
-
+        bottomBox.addView(actions);
         osdLayer.addView(bottomBox, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         root.addView(osdLayer, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void bindDockKeyNav(View btn) {
+        btn.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                    Ui.forceFocus(seekLine);
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    hideOsd();
+                    if (pausedByUser && player != null) {
+                        pausedByUser = false;
+                        player.setPlayWhenReady(true);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    private void buildQueueDrawer() {
+        queueDrawer = new FrameLayout(this);
+        queueDrawer.setBackgroundColor(0x8A000000);
+        queueDrawer.setVisibility(View.GONE);
+        queueDrawer.setClickable(true);
+
+        LinearLayout panel = Ui.column(this);
+        panel.setBackground(Ui.roundStroke(this, 0xF7141822, 0, Ui.SEPARATOR, 1f));
+        Ui.padding(panel, 22, 20, 22, 20);
+        queueDrawer.addView(panel, new FrameLayout.LayoutParams(Ui.dp(this, 396), -1, Gravity.RIGHT));
+
+        LinearLayout head = Ui.row(this);
+        queueDrawerTitle = Ui.bold(this, "播放队列", 18f, Ui.TEXT);
+        head.addView(queueDrawerTitle, Ui.lp(0, -2, 1f));
+        TextView closeBtn = Ui.action(this, "收起", -1, false);
+        closeBtn.setMinHeight(Ui.dp(this, 34));
+        Ui.padding(closeBtn, 12, 0, 12, 0);
+        closeBtn.setOnClickListener(v -> closeQueueDrawer());
+        head.addView(closeBtn, Ui.lp(-2, Ui.dp(this, 34)));
+        panel.addView(head, Ui.margin(-1, -2, 0, 0, 0, Ui.dp(this, 10)));
+
+        queueDrawerTabs = Ui.row(this);
+        panel.addView(queueDrawerTabs, Ui.margin(-1, -2, 0, 0, 0, Ui.dp(this, 10)));
+
+        FocusScrollView sc = new FocusScrollView(this);
+        queueDrawerList = Ui.column(this);
+        sc.addView(queueDrawerList, new FrameLayout.LayoutParams(-1, -2));
+        panel.addView(sc, Ui.lp(-1, 0, 1f));
+
+        root.addView(queueDrawer, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private boolean isQueueDrawerOpen() {
+        return queueDrawer != null && queueDrawer.getVisibility() == View.VISIBLE;
+    }
+
+    private void openQueueDrawer() {
+        if (currentVideo == null) return;
+        if (currentVideo.pages.size() > 1) queueDrawerMode = 1;
+        else if (playlist.size() > 1 || !currentVideo.ugcEpisodes.isEmpty()) queueDrawerMode = 0;
+        else queueDrawerMode = 2;
+
+        rebuildQueueDrawerContent(true);
+        queueDrawer.setVisibility(View.VISIBLE);
+        View panel = queueDrawer.getChildAt(0);
+        panel.setTranslationX(Ui.dp(this, 56));
+        panel.setAlpha(0f);
+        panel.animate().translationX(0f).alpha(1f).setDuration(150).setInterpolator(Ui.ease()).start();
+    }
+
+    private void closeQueueDrawer() {
+        if (!isQueueDrawerOpen()) return;
+        queueDrawer.setVisibility(View.GONE);
+    }
+
+    private void rebuildQueueDrawerContent(boolean focusActive) {
+        if (currentVideo == null) return;
+        queueDrawerTabs.removeAllViews();
+        queueDrawerList.removeAllViews();
+
+        boolean hasParts = currentVideo.pages.size() > 1;
+        List<VideoItem> primaryQueue = !currentVideo.ugcEpisodes.isEmpty() ? currentVideo.ugcEpisodes : playlist;
+        boolean hasPrimaryQueue = primaryQueue.size() > 1;
+        boolean hasRelated = !relatedList.isEmpty();
+
+        List<Integer> modes = new ArrayList<>();
+        List<String> modeNames = new ArrayList<>();
+        if (hasParts) {
+            modes.add(1);
+            modeNames.add("分P (" + currentVideo.pages.size() + ")");
+        }
+        if (hasPrimaryQueue) {
+            modes.add(0);
+            modeNames.add(!currentVideo.ugcEpisodes.isEmpty() ? "合集" : ("连播队列 (" + playlist.size() + ")"));
+        }
+        if (hasRelated) {
+            modes.add(2);
+            modeNames.add("相关推荐");
+        }
+        if (modes.isEmpty()) {
+            modes.add(0);
+            modeNames.add("当前播放");
+        }
+        if (!modes.contains(queueDrawerMode)) queueDrawerMode = modes.get(0);
+
+        queueDrawerTitle.setText(modeNames.get(modes.indexOf(queueDrawerMode)));
+        queueDrawerTabs.setVisibility(modes.size() > 1 ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < modes.size(); i++) {
+            final int m = modes.get(i);
+            TextView tab = Ui.action(this, modeNames.get(i), -1, m == queueDrawerMode);
+            tab.setMinHeight(Ui.dp(this, 34));
+            tab.setTextSize(12.5f);
+            Ui.padding(tab, 13, 0, 13, 0);
+            tab.setOnClickListener(v -> {
+                queueDrawerMode = m;
+                rebuildQueueDrawerContent(true);
+            });
+            queueDrawerTabs.addView(tab, Ui.margin(-2, Ui.dp(this, 34), i == 0 ? 0 : Ui.dp(this, 8), 0, 0, 0));
+        }
+
+        View activeFocusTarget = null;
+        if (queueDrawerMode == 1 && hasParts) {
+            for (int i = 0; i < currentVideo.pages.size(); i++) {
+                final int idx = i;
+                VideoItem.PagePart pt = currentVideo.pages.get(i);
+                boolean cur = (i == activePartIndex);
+                View row = makeDrawerItem(
+                        "P" + pt.page + " · " + pt.partTitle,
+                        VideoItem.formatSeconds(pt.durationSec),
+                        cur,
+                        () -> { closeQueueDrawer(); switchPartCid(idx); });
+                queueDrawerList.addView(row, Ui.margin(-1, -2, 0, 0, 0, Ui.dp(this, 7)));
+                if (cur || activeFocusTarget == null) activeFocusTarget = row;
+            }
+        } else {
+            final List<VideoItem> list = (queueDrawerMode == 2) ? relatedList : primaryQueue;
+            int lim = Math.min(40, list.size());
+            for (int i = 0; i < lim; i++) {
+                final int idx = i;
+                final VideoItem item = list.get(i);
+                boolean cur = item.canonicalId().equals(currentVideo.canonicalId()) && !item.canonicalId().isEmpty();
+                String meta = (item.authorName.isEmpty() ? "" : item.authorName)
+                        + (item.durationSec > 0 ? (" · " + item.durationText()) : "");
+                View row = makeDrawerItem(
+                        (i + 1) + ". " + item.title,
+                        meta,
+                        cur,
+                        () -> {
+                            closeQueueDrawer();
+                            if (list != playlist) {
+                                playlist.clear();
+                                playlist.addAll(list);
+                            }
+                            startVideoAt(idx);
+                        });
+                queueDrawerList.addView(row, Ui.margin(-1, -2, 0, 0, 0, Ui.dp(this, 7)));
+                if (cur || activeFocusTarget == null) activeFocusTarget = row;
+            }
+        }
+
+        if (focusActive && activeFocusTarget != null) {
+            final View fTarget = activeFocusTarget;
+            fTarget.post(() -> Ui.forceFocus(fTarget));
+        }
+    }
+
+    private View makeDrawerItem(String title, String sub, boolean active, Runnable onClick) {
+        LinearLayout box = Ui.column(this);
+        box.setFocusable(true);
+        box.setClickable(true);
+        Ui.disableDefaultHighlight(box);
+        Ui.padding(box, 14, 10, 14, 10);
+
+        final TextView t = Ui.ellipsis(this, title, 13.5f, active ? Ui.ACCENT_TEXT : Ui.TEXT, 2);
+        t.getPaint().setFakeBoldText(active);
+        box.addView(t);
+
+        final TextView s = (sub != null && !sub.isEmpty())
+                ? Ui.ellipsis(this, sub, 11.5f, Ui.TEXT_3, 1) : null;
+        if (s != null) {
+            box.addView(s, Ui.margin(-1, -2, 0, Ui.dp(this, 3), 0, 0));
+        }
+
+        Runnable paint = () -> {
+            boolean f = box.hasFocus();
+            box.setBackground(f ? Ui.round(this, Ui.FOCUS_FILL, 11)
+                    : (active ? Ui.roundStroke(this, Ui.TINT_PRIMARY, 11, 0x77FF6699, 1f)
+                    : Ui.round(this, Ui.SURFACE_2, 11)));
+            t.setTextColor(f ? Ui.ON_FOCUS : (active ? Ui.ACCENT_TEXT : Ui.TEXT));
+            if (s != null) s.setTextColor(f ? Ui.ON_FOCUS : Ui.TEXT_3);
+        };
+        paint.run();
+        box.setOnFocusChangeListener((v, has) -> paint.run());
+        box.setOnClickListener(v -> {
+            if (onClick != null) onClick.run();
+        });
+        return box;
     }
 
     private void initExoPlayer() {
         DefaultRenderersFactory rf = new DefaultRenderersFactory(this)
                 .setEnableDecoderFallback(true);
+        // 快速首帧缓冲策略：起播仅需 650ms 缓冲，上下键切视频速度提升一倍以上
         DefaultLoadControl lc = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15000, 35000, 1500, 3500)
+                .setBufferDurationsMs(12000, 32000, 650, 1600)
                 .setTargetBufferBytes(48 * 1024 * 1024)
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build();
@@ -408,10 +667,12 @@ public final class VideoPlayerActivity extends Activity {
             public void onRenderedFirstFrame() {
                 coverMask.setVisibility(View.GONE);
                 bufferingSpinner.setVisibility(View.GONE);
+                mediaReadyForSave = true;
                 if (candidateIdx < candidates.size()) {
                     PlayRoute.reward(candidates.get(candidateIdx).videoUrl);
                 }
                 danmakuView.watchdogHeartbeat();
+                prefetchNextVideoInQueue();
             }
 
             @Override
@@ -420,11 +681,13 @@ public final class VideoPlayerActivity extends Activity {
                     bufferingSpinner.setVisibility(View.VISIBLE);
                 } else if (state == Player.STATE_READY) {
                     bufferingSpinner.setVisibility(View.GONE);
+                    mediaReadyForSave = true;
+                    enforcePendingResumeSeek();
                     danmakuView.watchdogHeartbeat();
                 } else if (state == Player.STATE_ENDED) {
-                    saveWatchProgress();
+                    saveWatchProgress(true);
                     if (App.get().store().autoNext()) {
-                        playNextInQueue(false);
+                        switchAdjacentVideo(1, false);
                     } else {
                         showOsd(true);
                     }
@@ -433,9 +696,12 @@ public final class VideoPlayerActivity extends Activity {
 
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
-                playPauseBtn.setText(isPlaying ? "暂停" : "播放");
+                playPauseBtn.setText(isPlaying ? "暂停" : "继续");
                 Ui.icon(playPauseBtn, isPlaying ? IconView.PAUSE : IconView.PLAY,
                         playPauseBtn.getCurrentTextColor(), 16);
+                if (!isPlaying) {
+                    saveWatchProgress(true);
+                }
                 danmakuView.watchdogHeartbeat();
             }
 
@@ -450,9 +716,32 @@ public final class VideoPlayerActivity extends Activity {
                 if (candidateIdx < candidates.size()) {
                     PlayRoute.penalize(candidates.get(candidateIdx).videoUrl);
                 }
-                tryNextCandidate("播放线路异常，正在自动切换备用源…");
+                tryNextCandidate("播放线路波动，已自动切换备用源…");
             }
         });
+    }
+
+    /**
+     * 关键修复：DASH 分离流 (MergingMediaSource + ProgressiveMediaSource) 在解析 fMP4 sidx 索引前
+     * isSeekable=false，可能导致初始 startPosMs 被重置为 0。在 STATE_READY 时进行二次校验补偿。
+     */
+    private void enforcePendingResumeSeek() {
+        if (player == null || pendingResumeSeekMs < 1000L) return;
+        long target = pendingResumeSeekMs;
+        long dur = player.getDuration();
+        pendingResumeSeekMs = 0L;
+        if (dur > 10_000L && target >= dur - 2500L) {
+            return;
+        }
+        long cur = Math.max(0L, player.getCurrentPosition());
+        if (Math.abs(cur - target) > 1600L) {
+            player.seekTo(target);
+            danmakuView.onPlayerSeek(target);
+        }
+        if (!resumeToastShown) {
+            resumeToastShown = true;
+            Ui.notice(root, "已自动续播至 " + VideoItem.formatSeconds(target / 1000L));
+        }
     }
 
     private void fitVideoAspect(int vw, int vh, float par) {
@@ -469,38 +758,55 @@ public final class VideoPlayerActivity extends Activity {
             outH = sh;
             outW = Math.round(sh * videoAspect);
         }
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(outW, outH, Gravity.CENTER);
-        surfaceView.setLayoutParams(lp);
+        surfaceView.setLayoutParams(new FrameLayout.LayoutParams(outW, outH, Gravity.CENTER));
     }
 
     private void startVideoAt(int index) {
         if (index < 0 || index >= playlist.size()) return;
-        saveWatchProgress();
+        saveWatchProgress(true);
+        mediaReadyForSave = false;
+        mediaBoundVideo = null;
+
+        final int gen = ++playGeneration;
+        hideOsd();
+        player.stop();
+        player.clearMediaItems();
+
         playlistIndex = index;
         currentVideo = playlist.get(index);
-        activePartIndex = 0;
-        activeCid = currentVideo.cid;
+        pausedByUser = false;
+        pendingScrubTargetMs = -1L;
+        pendingResumeSeekMs = 0L;
+        resumeToastShown = false;
         relatedList.clear();
+
+        // 恢复该视频上次观看的分P与 CID 记忆
+        PlaybackMemory.Record remembered = PlaybackMemory.findVideo(currentVideo);
+        activePartIndex = remembered != null ? Math.max(0, remembered.partIndex) : 0;
+        activeCid = (remembered != null && remembered.cid > 0) ? remembered.cid : currentVideo.cid;
+
         if (!currentVideo.bvid.isEmpty()) {
             App.get().store().markFeedSeen(currentVideo.bvid);
         }
 
-        final int gen = ++playGeneration;
-        player.stop();
-        player.clearMediaItems();
         danmakuView.clearScreenItems();
         coverMask.setVisibility(View.VISIBLE);
         if (!currentVideo.fixCover().isEmpty()) {
             Images.load(currentVideo.fixCover(), coverMask, 960, 0);
         }
         bufferingSpinner.setVisibility(View.VISIBLE);
-        pauseBadge.setVisibility(View.GONE);
         updateMetaUi();
-        showInfoBannerBriefly();
+        showBriefTopBanner();
 
         if (currentVideo.isPgc && activeCid > 0) {
             loadStreamAndDanmaku(gen, currentVideo, activeCid);
             return;
+        }
+
+        // 若已知有效 CID（如后台预热或记忆命中），立即并行拉流起播，无需串行苦等 videoDetail！
+        final long fastStartCid = activeCid;
+        if (fastStartCid > 0) {
+            loadStreamAndDanmaku(gen, currentVideo, fastStartCid);
         }
 
         Async.run(() -> App.get().api().videoDetail(currentVideo.bvid, currentVideo.aid), (detail, err) -> {
@@ -510,6 +816,17 @@ public final class VideoPlayerActivity extends Activity {
                 currentVideo = detail;
                 if (keepProgress > 0 && currentVideo.progressSec <= 0) currentVideo.progressSec = keepProgress;
                 playlist.set(playlistIndex, currentVideo);
+
+                PlaybackMemory.Record rec = PlaybackMemory.findVideo(currentVideo);
+                if (rec != null && rec.cid > 0 && currentVideo.pages.size() > 1) {
+                    for (int i = 0; i < currentVideo.pages.size(); i++) {
+                        if (currentVideo.pages.get(i).cid == rec.cid) {
+                            activePartIndex = i;
+                            activeCid = rec.cid;
+                            break;
+                        }
+                    }
+                }
                 if (activeCid <= 0) activeCid = currentVideo.cid;
                 for (int i = 0; i < currentVideo.pages.size(); i++) {
                     if (currentVideo.pages.get(i).cid == activeCid) {
@@ -524,43 +841,161 @@ public final class VideoPlayerActivity extends Activity {
                 return;
             }
             updateMetaUi();
-            loadStreamAndDanmaku(gen, currentVideo, activeCid);
+            if (fastStartCid <= 0 || fastStartCid != activeCid) {
+                loadStreamAndDanmaku(gen, currentVideo, activeCid);
+            }
             loadRelatedAsync(gen, currentVideo);
+        });
+    }
+
+    /** 后台静默预解析队列下一条视频的 CID，使遥控器按 ↓ 切视频达到秒开体验。 */
+    private void prefetchNextVideoInQueue() {
+        final int nextIdx = playlistIndex + 1;
+        if (nextIdx < 0 || nextIdx >= playlist.size()) return;
+        final VideoItem next = playlist.get(nextIdx);
+        if (next == null || next.cid > 0 || next.isPgc) return;
+        Async.runBg(() -> App.get().api().videoDetail(next.bvid, next.aid), (detail, err) -> {
+            if (detail != null && detail.cid > 0 && nextIdx < playlist.size() && playlist.get(nextIdx) == next) {
+                next.cid = detail.cid;
+                if (next.aid <= 0) next.aid = detail.aid;
+                if (next.pages.isEmpty() && !detail.pages.isEmpty()) next.pages.addAll(detail.pages);
+            }
         });
     }
 
     private void switchPartCid(int partIndex) {
         if (currentVideo == null || partIndex < 0 || partIndex >= currentVideo.pages.size()) return;
-        saveWatchProgress();
-        activePartIndex = partIndex;
-        activeCid = currentVideo.pages.get(partIndex).cid;
+        saveWatchProgress(true);
+        mediaReadyForSave = false;
+        mediaBoundVideo = null;
         final int gen = ++playGeneration;
         player.stop();
+        player.clearMediaItems();
+        activePartIndex = partIndex;
+        activeCid = currentVideo.pages.get(partIndex).cid;
+        pausedByUser = false;
+        pendingResumeSeekMs = 0L;
+        resumeToastShown = false;
         danmakuView.clearScreenItems();
         bufferingSpinner.setVisibility(View.VISIBLE);
         updateMetaUi();
+        showBriefTopBanner();
         loadStreamAndDanmaku(gen, currentVideo, activeCid);
     }
 
-    private void loadStreamAndDanmaku(final int gen, final VideoItem video, final long cid) {
-        long resumeMs = PlaybackMemory.get(video.canonicalId(), cid);
-        if (resumeMs <= 0 && video.progressSec > 3 && (video.durationSec <= 0 || video.progressSec < video.durationSec - 5)) {
-            resumeMs = video.progressSec * 1000L;
-        }
-        final long startPosMs = Math.max(0L, resumeMs);
+    /**
+     * 遥控器上下键无缝切视频：
+     * dir = +1 (↓ 下一个视频/分P/合集/相关推荐/推荐续流)
+     * dir = -1 (↑ 上一个视频/分P)
+     */
+    private void switchAdjacentVideo(int dir, boolean manual) {
+        long now = SystemClock.uptimeMillis();
+        if (manual && now - lastSwitchVideoMs < 220L) return;
+        lastSwitchVideoMs = now;
 
-        // 1. 立即并行启动双源弹幕加载（不等待视频首帧，起播即有弹幕！）
-        topDanmakuBadge.setText("弹幕双源加载中…");
+        if (dir > 0) {
+            if (currentVideo != null && currentVideo.pages.size() > 1
+                    && activePartIndex + 1 < currentVideo.pages.size()) {
+                switchPartCid(activePartIndex + 1);
+                return;
+            }
+            if (playlistIndex + 1 < playlist.size()) {
+                startVideoAt(playlistIndex + 1);
+                return;
+            }
+            // 已到当前列表末尾：自动无缝接续合集或相关推荐，永不卡死
+            if (appendContinuationToPlaylist()) {
+                startVideoAt(playlistIndex + 1);
+                return;
+            }
+            fetchMoreRecommendAndAdvance(manual);
+        } else {
+            if (currentVideo != null && currentVideo.pages.size() > 1 && activePartIndex > 0) {
+                switchPartCid(activePartIndex - 1);
+                return;
+            }
+            if (playlistIndex > 0) {
+                startVideoAt(playlistIndex - 1);
+                return;
+            }
+            if (manual) {
+                Ui.notice(root, "已是队列第 1 个视频");
+            }
+        }
+    }
+
+    private boolean appendContinuationToPlaylist() {
+        Set<String> existing = new HashSet<>();
+        for (VideoItem v : playlist) {
+            if (!v.canonicalId().isEmpty()) existing.add(v.canonicalId());
+        }
+        int before = playlist.size();
+        if (currentVideo != null && !currentVideo.ugcEpisodes.isEmpty()) {
+            int curEp = -1;
+            for (int i = 0; i < currentVideo.ugcEpisodes.size(); i++) {
+                if (currentVideo.ugcEpisodes.get(i).canonicalId().equals(currentVideo.canonicalId())) {
+                    curEp = i;
+                    break;
+                }
+            }
+            int start = curEp >= 0 ? curEp + 1 : 0;
+            for (int i = start; i < currentVideo.ugcEpisodes.size(); i++) {
+                VideoItem ep = currentVideo.ugcEpisodes.get(i);
+                if (existing.add(ep.canonicalId())) playlist.add(ep);
+            }
+        }
+        if (playlist.size() == before && !relatedList.isEmpty()) {
+            for (VideoItem rel : relatedList) {
+                if (!rel.canonicalId().isEmpty() && existing.add(rel.canonicalId())) {
+                    playlist.add(rel);
+                    if (playlist.size() - before >= 10) break;
+                }
+            }
+        }
+        return playlist.size() > before;
+    }
+
+    private void fetchMoreRecommendAndAdvance(final boolean manual) {
+        if (fetchingMoreFeed) return;
+        fetchingMoreFeed = true;
+        if (manual) Ui.notice(root, "正在为您续接下一批推荐视频…");
+        final int freshIdx = App.get().store().nextFreshIdx();
+        final Set<String> seen = App.get().store().seenFeedIds();
+        Async.run(() -> App.get().api().recommendFeed(freshIdx, seen), (more, err) -> {
+            fetchingMoreFeed = false;
+            if (isFinishing() || more == null || more.isEmpty()) {
+                if (manual) Ui.notice(root, "暂无更多可连播视频");
+                return;
+            }
+            Set<String> existing = new HashSet<>();
+            for (VideoItem v : playlist) existing.add(v.canonicalId());
+            int added = 0;
+            for (VideoItem v : more) {
+                if (!v.canonicalId().isEmpty() && existing.add(v.canonicalId())) {
+                    playlist.add(v);
+                    added++;
+                }
+            }
+            if (added > 0 && playlistIndex + 1 < playlist.size()) {
+                startVideoAt(playlistIndex + 1);
+            }
+        });
+    }
+
+    private void loadStreamAndDanmaku(final int gen, final VideoItem video, final long cid) {
+        final long startPosMs = Math.max(0L, PlaybackMemory.getResumeMs(video, cid));
+        pendingResumeSeekMs = startPosMs;
+
+        topDanmakuBadge.setText("弹幕加载中…");
         activeTimeline = App.get().api().danmaku().bootstrap(
                 video.aid, cid, startPosMs, video.durationSec * 1000L,
                 (tl, count, summary) -> {
                     if (isFinishing() || gen != playGeneration) return;
-                    topDanmakuBadge.setText(App.get().store().danmakuOn() ? summary : "弹幕已关闭");
+                    topDanmakuBadge.setText(App.get().store().danmakuOn() ? summary : "弹幕已关");
                     danmakuView.onTimelineDataGrew();
                 });
         danmakuView.bindTimeline(activeTimeline, startPosMs);
 
-        // 2. 拉取 DASH / MP4 播放地址
         Async.run(() -> App.get().api().resolvePlayStream(video, cid, targetQn), (ps, err) -> {
             if (isFinishing() || gen != playGeneration) return;
             if (ps == null) {
@@ -586,11 +1021,13 @@ public final class VideoPlayerActivity extends Activity {
         transferredBytes.set(0L);
         lastWatchdogBytes = 0L;
         stallTicks = 0;
+        pendingResumeSeekMs = Math.max(0L, startPosMs);
 
         String codecTag = pair.codecId == PlayStream.CODEC_HEVC ? "HEVC" : "AVC";
-        topStreamBadge.setText(pair.qualityLabel + " · " + codecTag);
+        String badge = pair.qualityLabel + " · " + codecTag;
+        topStreamBadge.setText(badge);
+        briefBadgeText.setText(badge);
         qualityBtn.setText(pair.qualityLabel);
-        speedBtn.setText(normalSpeed + "x");
 
         DataSource.Factory dsFactory = VideoCache.cachedFactory(this, "https://www.bilibili.com/", transferredBytes);
         ProgressiveMediaSource.Factory prog = new ProgressiveMediaSource.Factory(dsFactory)
@@ -618,13 +1055,14 @@ public final class VideoPlayerActivity extends Activity {
         }
 
         player.setMediaSource(source, Math.max(0L, startPosMs));
+        mediaBoundVideo = currentVideo;
         player.setPlaybackParameters(new PlaybackParameters(normalSpeed));
         player.prepare();
-        player.setPlayWhenReady(true);
+        player.setPlayWhenReady(!pausedByUser);
     }
 
     private void tryNextCandidate(String toastMsg) {
-        long curPos = player != null ? Math.max(0L, player.getCurrentPosition()) : 0L;
+        long curPos = player != null ? Math.max(pendingResumeSeekMs, player.getCurrentPosition()) : pendingResumeSeekMs;
         if (candidateIdx + 1 < candidates.size()) {
             candidateIdx++;
             if (toastMsg != null) Ui.notice(root, toastMsg);
@@ -641,7 +1079,11 @@ public final class VideoPlayerActivity extends Activity {
             if (isFinishing() || gen != playGeneration || rel == null) return;
             relatedList.clear();
             relatedList.addAll(rel);
-            rebuildBottomShelf();
+            if (playlist.size() <= 1 && !relatedList.isEmpty()) {
+                appendContinuationToPlaylist();
+                prefetchNextVideoInQueue();
+            }
+            updateQueueBtnLabel();
         });
     }
 
@@ -650,24 +1092,28 @@ public final class VideoPlayerActivity extends Activity {
         String partSuffix = "";
         if (currentVideo.pages.size() > 1 && activePartIndex < currentVideo.pages.size()) {
             VideoItem.PagePart pt = currentVideo.pages.get(activePartIndex);
-            partSuffix = "  [P" + pt.page + " " + pt.partTitle + "]";
+            boolean sameAsMain = pt.partTitle == null || pt.partTitle.isEmpty() || pt.partTitle.equals(currentVideo.title);
+            partSuffix = sameAsMain ? ("  [P" + pt.page + "]") : ("  [P" + pt.page + " " + pt.partTitle + "]");
         }
-        topTitleText.setText(currentVideo.title + partSuffix);
-        String meta = (currentVideo.authorName.isEmpty() ? "" : ("UP主：" + currentVideo.authorName))
-                + (currentVideo.viewCount > 0 ? ("  ·  " + VideoItem.formatCount(currentVideo.viewCount) + "播放") : "")
-                + (currentVideo.danmakuCount > 0 ? ("  ·  " + VideoItem.formatCount(currentVideo.danmakuCount) + "弹幕") : "")
-                + (currentVideo.bvid.isEmpty() ? "" : ("  ·  " + currentVideo.bvid));
+        String fullTitle = currentVideo.title + partSuffix;
+        topTitleText.setText(fullTitle);
+        briefTitleText.setText(fullTitle);
+
+        String queuePos = playlist.size() > 1 ? ("[" + (playlistIndex + 1) + "/" + playlist.size() + "]  ") : "";
+        String meta = queuePos
+                + (currentVideo.authorName.isEmpty() ? "" : ("UP " + currentVideo.authorName))
+                + (currentVideo.viewCount > 0 ? (" · " + VideoItem.formatCount(currentVideo.viewCount) + "播放") : "")
+                + "   |   ↑↓ 切视频 · ←→ 快进退 · OK 暂停/菜单";
         topMetaText.setText(meta);
+        briefSubText.setText(meta);
 
-        likeBtn.setText(currentVideo.liked ? ("已赞 " + VideoItem.formatCount(currentVideo.likeCount))
-                : ("点赞 " + (currentVideo.likeCount > 0 ? VideoItem.formatCount(currentVideo.likeCount) : "")).trim());
-        Ui.setOverlayActive(likeBtn, currentVideo.liked);
-
-        coinBtn.setText(currentVideo.coinedCount > 0 ? ("已投币(" + currentVideo.coinedCount + ")") : "投币/三连");
-        Ui.setOverlayActive(coinBtn, currentVideo.coinedCount > 0);
-
-        favBtn.setText(currentVideo.favored ? "已收藏" : "收藏");
-        Ui.setOverlayActive(favBtn, currentVideo.favored);
+        boolean engaged = currentVideo.liked || currentVideo.coinedCount > 0 || currentVideo.favored;
+        String engageLabel = (currentVideo.liked && currentVideo.coinedCount > 0 && currentVideo.favored)
+                ? "已三连"
+                : (currentVideo.liked ? ("已赞 " + (currentVideo.likeCount > 0 ? VideoItem.formatCount(currentVideo.likeCount) : "")).trim()
+                : ("点赞 " + (currentVideo.likeCount > 0 ? VideoItem.formatCount(currentVideo.likeCount) : "三连")).trim());
+        engageBtn.setText(engageLabel);
+        Ui.setOverlayActive(engageBtn, engaged);
 
         boolean dmOn = App.get().store().danmakuOn();
         dmToggleBtn.setText(dmOn ? "弹幕: 开" : "弹幕: 关");
@@ -675,90 +1121,56 @@ public final class VideoPlayerActivity extends Activity {
                 dmToggleBtn.getCurrentTextColor(), 16);
         Ui.setOverlayActive(dmToggleBtn, dmOn);
 
-        boolean hasEps = currentVideo.pages.size() > 1 || !currentVideo.ugcEpisodes.isEmpty();
-        episodeBtn.setVisibility(hasEps ? View.VISIBLE : View.GONE);
-        if (currentVideo.pages.size() > 1) {
-            episodeBtn.setText("分P (" + (activePartIndex + 1) + "/" + currentVideo.pages.size() + ")");
-        } else if (!currentVideo.ugcEpisodes.isEmpty()) {
-            episodeBtn.setText("合集 (" + currentVideo.ugcEpisodes.size() + ")");
-        }
+        updateQueueBtnLabel();
 
         commentBtn.setText(currentVideo.replyCount > 0
                 ? ("评论 " + VideoItem.formatCount(currentVideo.replyCount)) : "评论");
-        upSpaceBtn.setVisibility(currentVideo.authorMid > 0 ? View.VISIBLE : View.GONE);
-        rebuildBottomShelf();
     }
 
-    private void rebuildBottomShelf() {
-        if (currentVideo == null) return;
-        shelfRow.removeAllViews();
+    private void updateQueueBtnLabel() {
+        if (currentVideo == null || queueBtn == null) return;
         if (currentVideo.pages.size() > 1) {
-            shelfTitle.setText("分P选集 (" + currentVideo.pages.size() + ")");
-            for (int i = 0; i < currentVideo.pages.size(); i++) {
-                final int idx = i;
-                VideoItem.PagePart pt = currentVideo.pages.get(i);
-                TextView chip = Ui.overlayAction(this, "P" + pt.page + " " + pt.partTitle, -1, i == activePartIndex);
-                chip.setOnClickListener(v -> { hideOsd(); switchPartCid(idx); });
-                shelfRow.addView(chip, Ui.margin(-2, Ui.dp(this, 36), i == 0 ? 0 : Ui.dp(this, 8), 0, 0, 0));
-            }
-            shelfSection.setVisibility(View.VISIBLE);
-            return;
+            queueBtn.setText("分P " + (activePartIndex + 1) + "/" + currentVideo.pages.size());
+        } else if (!currentVideo.ugcEpisodes.isEmpty()) {
+            queueBtn.setText("合集 (" + currentVideo.ugcEpisodes.size() + ")");
+        } else if (playlist.size() > 1) {
+            queueBtn.setText("队列 " + (playlistIndex + 1) + "/" + playlist.size());
+        } else {
+            queueBtn.setText("选集/推荐");
         }
-        List<VideoItem> list = !currentVideo.ugcEpisodes.isEmpty() ? currentVideo.ugcEpisodes : relatedList;
-        if (list.isEmpty()) {
-            shelfSection.setVisibility(View.GONE);
-            return;
-        }
-        shelfTitle.setText(!currentVideo.ugcEpisodes.isEmpty()
-                ? ("合集：" + currentVideo.seasonTitle) : "相关推荐（确认键直接连播）");
-        int lim = Math.min(16, list.size());
-        for (int i = 0; i < lim; i++) {
-            final VideoItem item = list.get(i);
-            boolean cur = !item.bvid.isEmpty() && item.bvid.equals(currentVideo.bvid);
-            TextView chip = Ui.overlayAction(this, item.title, -1, cur);
-            chip.setMaxWidth(Ui.dp(this, 240));
-            chip.setOnClickListener(v -> {
-                hideOsd();
-                playlist.clear();
-                playlist.addAll(list);
-                startVideoAt(list.indexOf(item));
-            });
-            shelfRow.addView(chip, Ui.margin(-2, Ui.dp(this, 36), i == 0 ? 0 : Ui.dp(this, 8), 0, 0, 0));
-        }
-        shelfSection.setVisibility(View.VISIBLE);
     }
 
     private void tickWatchdog() {
         if (player == null || currentVideo == null) return;
+        watchdogTicks++;
         long pos = Math.max(0L, player.getCurrentPosition());
         long buf = Math.max(pos, player.getBufferedPosition());
         long dur = Math.max(0L, player.getDuration());
 
-        seekLine.update(pos, buf, dur);
-        timeLabel.setText(VideoItem.formatSeconds(pos / 1000L) + " / "
+        long displayPos = pendingScrubTargetMs >= 0L ? pendingScrubTargetMs : pos;
+        seekLine.update(displayPos, buf, dur);
+        timeLabel.setText(VideoItem.formatSeconds(displayPos / 1000L) + " / "
                 + VideoItem.formatSeconds(dur > 0 ? dur / 1000L : currentVideo.durationSec));
 
-        // 1. 弹幕双源守护：动态预取后续 6 分钟分片并强制保活弹幕 VSYNC 循环
         if (activeTimeline != null && activeCid > 0) {
             App.get().api().danmaku().ensureWindowLoaded(activeTimeline, pos,
                     dur > 0 ? dur : currentVideo.durationSec * 1000L,
                     (tl, count, summary) -> {
                         if (!isFinishing()) {
-                            topDanmakuBadge.setText(App.get().store().danmakuOn() ? summary : "弹幕已关闭");
+                            topDanmakuBadge.setText(App.get().store().danmakuOn() ? summary : "弹幕已关");
                             danmakuView.onTimelineDataGrew();
                         }
                     });
         }
         danmakuView.watchdogHeartbeat();
 
-        // 2. 缓冲卡死检测（连续 9 秒处于 BUFFERING 且 0 字节增长则自动换备用 CDN 线路）
         if (player.getPlaybackState() == Player.STATE_BUFFERING && player.getPlayWhenReady()) {
             long curBytes = transferredBytes.get();
             if (curBytes - lastWatchdogBytes < 16384L) {
                 stallTicks++;
-                if (stallTicks >= 18) { // 9s
+                if (stallTicks >= 18) {
                     stallTicks = 0;
-                    tryNextCandidate("当前 CDN 节点响应缓慢，已自动切换备用线路");
+                    tryNextCandidate("当前节点响应较慢，已自动切换备用线路");
                 }
             } else {
                 stallTicks = 0;
@@ -769,20 +1181,49 @@ public final class VideoPlayerActivity extends Activity {
             lastWatchdogBytes = transferredBytes.get();
         }
 
-        // 3. 每 15 秒自动保存本地续播点并回传 B 站云端观看历史
+        // 每 2 秒高频写入内存级 PlaybackMemory（0 开销，确保单次冷启动内随时秒退都有精确记忆）
+        if (watchdogTicks % 4 == 0 && player.getPlaybackState() == Player.STATE_READY) {
+            saveMemorySnapshotOnly();
+        }
+
+        // 每 10 秒落盘本地历史并同步 B 站云端历史
         long sec = pos / 1000L;
-        if (sec > 3 && Math.abs(sec - lastHistoryReportSec) >= 15) {
-            lastHistoryReportSec = sec;
-            saveWatchProgress();
+        if (sec >= 1 && Math.abs(sec - lastDiskSaveSec) >= 10) {
+            lastDiskSaveSec = sec;
+            saveWatchProgress(true);
         }
     }
 
-    private void saveWatchProgress() {
-        if (player == null || currentVideo == null) return;
+    private void saveMemorySnapshotOnly() {
+        if (player == null || currentVideo == null || !mediaReadyForSave || mediaBoundVideo != currentVideo) return;
+        if (player.getPlaybackState() == Player.STATE_IDLE) return;
         long pos = Math.max(0L, player.getCurrentPosition());
         long dur = Math.max(0L, player.getDuration());
-        if (pos < 2000L) return;
-        PlaybackMemory.save(currentVideo.canonicalId(), activeCid, pos, dur);
+        if (pos < 1000L) return;
+        String partTitle = (currentVideo.pages.size() > 1 && activePartIndex < currentVideo.pages.size())
+                ? currentVideo.pages.get(activePartIndex).partTitle : "";
+        currentVideo.progressSec = pos / 1000L;
+        currentVideo.lastPartIndex = activePartIndex;
+        currentVideo.partCount = currentVideo.pages.size();
+        PlaybackMemory.save(currentVideo, activeCid, activePartIndex, partTitle, pos, dur);
+    }
+
+    private void saveWatchProgress(boolean persistDisk) {
+        if (player == null || currentVideo == null || !mediaReadyForSave || mediaBoundVideo != currentVideo) return;
+        long pos = Math.max(0L, player.getCurrentPosition());
+        long dur = Math.max(0L, player.getDuration());
+        if (pos < 1000L) return;
+
+        String partTitle = (currentVideo.pages.size() > 1 && activePartIndex < currentVideo.pages.size())
+                ? currentVideo.pages.get(activePartIndex).partTitle : "";
+        currentVideo.progressSec = pos / 1000L;
+        currentVideo.lastPartIndex = activePartIndex;
+        currentVideo.partCount = currentVideo.pages.size();
+        if (activeCid > 0) currentVideo.cid = activeCid;
+
+        PlaybackMemory.save(currentVideo, activeCid, activePartIndex, partTitle, pos, dur);
+        if (!persistDisk) return;
+
         App.get().store().recordHistory(currentVideo, pos);
         final long aid = currentVideo.aid;
         final long cid = activeCid;
@@ -795,55 +1236,66 @@ public final class VideoPlayerActivity extends Activity {
         }
     }
 
-    private void playNextInQueue(boolean manual) {
-        if (currentVideo != null && currentVideo.pages.size() > 1
-                && activePartIndex + 1 < currentVideo.pages.size()) {
-            Ui.notice(root, "正在连播下一分P…");
-            switchPartCid(activePartIndex + 1);
-            return;
-        }
-        if (playlistIndex + 1 < playlist.size()) {
-            Ui.notice(root, "正在播放下一集…");
-            startVideoAt(playlistIndex + 1);
-            return;
-        }
-        if (!relatedList.isEmpty()) {
-            VideoItem nextRel = relatedList.get(0);
-            playlist.add(nextRel);
-            Ui.notice(root, "正在连播相关推荐：" + nextRel.title);
-            startVideoAt(playlist.size() - 1);
-            return;
-        }
-        if (manual) Ui.notice(root, "已经是最后一集了");
-    }
-
-    // ------------------------------------------------------------------ 互动与设置弹窗
-    private void togglePlayPause() {
-        if (player == null) return;
-        boolean wantPlay = !player.isPlaying();
-        player.setPlayWhenReady(wantPlay);
-        pauseBadge.setVisibility(wantPlay ? View.GONE : View.VISIBLE);
-    }
-
-    private void stepSeek(long deltaMs) {
+    // ------------------------------------------------------------------ 播放控制与分层弹窗
+    private void stepSeekImmediate(long deltaMs) {
         if (player == null) return;
         long dur = player.getDuration();
         long cur = player.getCurrentPosition();
         long target = Math.max(0L, cur + deltaMs);
         if (dur > 0) target = Math.min(dur - 500L, target);
+        pendingResumeSeekMs = 0L;
         player.seekTo(target);
         danmakuView.onPlayerSeek(target);
         seekLine.update(target, player.getBufferedPosition(), dur);
-        Ui.notice(root, (deltaMs >= 0 ? "快进 ▸ " : "快退 ◂ ")
-                + VideoItem.formatSeconds(target / 1000L)
-                + (dur > 0 ? (" / " + VideoItem.formatSeconds(dur / 1000L)) : ""));
+        saveMemorySnapshotOnly();
+    }
+
+    /** 沉浸态累加防抖快进退：连续点按左右键时 0ms 推进浮层游标，松手 170ms 后一次性精准 Seek，彻底消除连按卡顿。 */
+    private void queueAccumulatedScrub(long deltaMs) {
+        if (player == null) return;
+        long dur = player.getDuration() > 0 ? player.getDuration()
+                : (currentVideo != null ? currentVideo.durationSec * 1000L : 0L);
+        long cur = player.getCurrentPosition();
+        if (pendingScrubTargetMs < 0L) {
+            pendingScrubOriginMs = cur;
+            pendingScrubTargetMs = cur;
+        }
+        long next = Math.max(0L, pendingScrubTargetMs + deltaMs);
+        if (dur > 1000L) next = Math.min(dur - 500L, next);
+        pendingScrubTargetMs = next;
+
+        long diffSec = (pendingScrubTargetMs - pendingScrubOriginMs) / 1000L;
+        String diffTag = (diffSec >= 0 ? "  (+" : "  (") + diffSec + "s)";
+        miniSeekLine.update(pendingScrubTargetMs, player.getBufferedPosition(), dur);
+        miniScrubLabel.setText(VideoItem.formatSeconds(pendingScrubTargetMs / 1000L)
+                + (dur > 0 ? (" / " + VideoItem.formatSeconds(dur / 1000L)) : "") + diffTag);
+
+        handler.removeCallbacks(hideMiniScrubTask);
+        if (miniScrubBox.getVisibility() != View.VISIBLE) {
+            Ui.fadeIn(miniScrubBox, 100);
+        }
+        handler.postDelayed(hideMiniScrubTask, 1800L);
+
+        handler.removeCallbacks(commitScrubTask);
+        handler.postDelayed(commitScrubTask, 170L);
+    }
+
+    private void commitAccumulatedScrub() {
+        if (player == null || pendingScrubTargetMs < 0L) return;
+        long target = pendingScrubTargetMs;
+        pendingScrubTargetMs = -1L;
+        pendingScrubOriginMs = -1L;
+        pendingResumeSeekMs = 0L;
+        player.seekTo(target);
+        danmakuView.onPlayerSeek(target);
+        saveWatchProgress(true);
     }
 
     private void activateTempSpeedBoost() {
         if (!rightKeyDown || osdVisible || player == null || !player.isPlaying()) return;
         holdingFastForward = true;
         player.setPlaybackParameters(new PlaybackParameters(2.0f));
-        Ui.fadeIn(speedBoostBadge, 120);
+        Ui.fadeIn(speedBoostBadge, 110);
     }
 
     private void releaseTempSpeedBoost() {
@@ -851,7 +1303,7 @@ public final class VideoPlayerActivity extends Activity {
         if (holdingFastForward) {
             holdingFastForward = false;
             if (player != null) player.setPlaybackParameters(new PlaybackParameters(normalSpeed));
-            Ui.fadeOut(speedBoostBadge, 140);
+            Ui.fadeOut(speedBoostBadge, 130);
         }
     }
 
@@ -861,8 +1313,86 @@ public final class VideoPlayerActivity extends Activity {
         s.setDanmakuOn(next);
         danmakuView.applySettings();
         updateMetaUi();
-        topDanmakuBadge.setText(next && activeTimeline != null ? activeTimeline.statusSummary() : "弹幕已关闭");
+        topDanmakuBadge.setText(next && activeTimeline != null ? activeTimeline.statusSummary() : "弹幕已关");
         Ui.notice(root, next ? "弹幕已开启" : "弹幕已关闭");
+    }
+
+    private void openEngagementDialog() {
+        if (currentVideo == null) return;
+        String likeLabel = currentVideo.liked ? "取消点赞" : ("👍 点赞支持"
+                + (currentVideo.likeCount > 0 ? (" (" + VideoItem.formatCount(currentVideo.likeCount) + ")") : ""));
+        String[] opts = {
+                "★ 一键三连\t赞 + 2硬币 + 收藏",
+                likeLabel + "\t" + (currentVideo.liked ? "已赞" : "点亮"),
+                "投币支持 UP 主\t" + (currentVideo.coinedCount > 0 ? ("已投 " + currentVideo.coinedCount + " 币") : "1币 / 2币"),
+                "加入收藏夹\t" + (currentVideo.favored ? "已收藏" : "选择收藏夹")
+        };
+        TvDialog.options(this, "互动支持", null, opts, -1, 0, engageBtn, pick -> {
+            if (pick == 0) doTripleCombo();
+            else if (pick == 1) doLike();
+            else if (pick == 2) openCoinDialog();
+            else if (pick == 3) openFavDialog();
+        });
+    }
+
+    private void openMoreSettingsSheet() {
+        if (currentVideo == null) return;
+        Store s = App.get().store();
+        String lineInfo = candidates.isEmpty() ? "自动" : ("线路 " + (candidateIdx + 1) + "/" + candidates.size());
+        String upName = currentVideo.authorName.isEmpty() ? "查看主页" : currentVideo.authorName;
+        String[] opts = {
+                "播放倍速\t" + normalSpeed + "x",
+                "弹幕显示与屏蔽设置\t" + BiliDanmakuView.AREA_LABELS[s.danmakuArea()] + " · " + BiliDanmakuView.SIZE_LABELS[s.danmakuSize()],
+                "进入 UP 主空间\t" + upName,
+                "切换备用 CDN 线路\t" + lineInfo,
+                "播完自动连播下一条\t" + (s.autoNext() ? "开启" : "关闭"),
+                "手机扫码分享该视频\t生成二维码"
+        };
+        TvDialog.options(this, "更多播放选项", null, opts, -1, 0, moreBtn, pick -> {
+            switch (pick) {
+                case 0:
+                    openSpeedDialog();
+                    break;
+                case 1:
+                    openDanmakuSettingsDialog();
+                    break;
+                case 2:
+                    if (currentVideo.authorMid > 0) {
+                        UpSpaceActivity.open(this, currentVideo.authorMid, currentVideo.authorName, currentVideo.authorAvatar);
+                    } else {
+                        Ui.notice(root, "当前内容无独立 UP 主空间");
+                    }
+                    break;
+                case 3:
+                    openCandidateLineDialog();
+                    break;
+                case 4:
+                    s.setAutoNext(!s.autoNext());
+                    Ui.notice(root, "自动连播已" + (s.autoNext() ? "开启" : "关闭"));
+                    break;
+                case 5:
+                    String url = currentVideo.isPgc && currentVideo.epId > 0
+                            ? ("https://www.bilibili.com/bangumi/play/ep" + currentVideo.epId)
+                            : ("https://www.bilibili.com/video/" + (currentVideo.bvid.isEmpty() ? ("av" + currentVideo.aid) : currentVideo.bvid));
+                    ShareDialog.show(this, currentVideo.title, url, url);
+                    break;
+            }
+        });
+    }
+
+    private void openCandidateLineDialog() {
+        if (candidates == null || candidates.isEmpty()) return;
+        String[] labels = new String[candidates.size()];
+        for (int i = 0; i < candidates.size(); i++) {
+            PlayStream.ResolvedPair p = candidates.get(i);
+            String codec = p.codecId == PlayStream.CODEC_HEVC ? "HEVC" : "AVC";
+            labels[i] = "线路 " + (i + 1) + " · " + p.qualityLabel + " (" + codec + ")";
+        }
+        TvDialog.choose(this, "切换播放线路", null, labels, candidateIdx, moreBtn, pick -> {
+            long pos = player != null ? Math.max(0L, player.getCurrentPosition()) : 0L;
+            candidateIdx = pick;
+            playCurrentCandidate(pos);
+        });
     }
 
     private void doLike() {
@@ -890,33 +1420,29 @@ public final class VideoPlayerActivity extends Activity {
                 currentVideo.favored = true;
                 currentVideo.coinedCount = Math.max(currentVideo.coinedCount, 2);
                 updateMetaUi();
-                Ui.notice(root, "★ 一键三连成功！感谢对 UP 主的支持！");
+                Ui.notice(root, "★ 一键三连成功！");
             } else {
                 Ui.notice(root, err != null ? err.getMessage() : "三连失败");
             }
         });
     }
 
-    private void openCoinOrTripleDialog() {
+    private void openCoinDialog() {
         if (!ensureLogged()) return;
-        String[] opts = {"★ 一键三连（点赞 + 投2币 + 收藏）", "投 1 枚硬币（并点赞）", "投 2 枚硬币（并点赞）"};
-        TvDialog.choose(this, "支持 UP 主", null, opts, 0, coinBtn, pick -> {
-            if (pick == 0) {
-                doTripleCombo();
-            } else {
-                final int coins = pick;
-                Async.run(() -> App.get().api().coinVideo(currentVideo.aid, coins, true), (ok, err) -> {
-                    if (isFinishing()) return;
-                    if (Boolean.TRUE.equals(ok)) {
-                        currentVideo.coinedCount += coins;
-                        currentVideo.liked = true;
-                        updateMetaUi();
-                        Ui.notice(root, "成功投出 " + coins + " 枚硬币！");
-                    } else {
-                        Ui.notice(root, err != null ? err.getMessage() : "投币失败");
-                    }
-                });
-            }
+        String[] opts = {"投 1 枚硬币（并点赞）", "投 2 枚硬币（并点赞）"};
+        TvDialog.choose(this, "投币支持 UP 主", null, opts, 0, engageBtn, pick -> {
+            final int coins = pick + 1;
+            Async.run(() -> App.get().api().coinVideo(currentVideo.aid, coins, true), (ok, err) -> {
+                if (isFinishing()) return;
+                if (Boolean.TRUE.equals(ok)) {
+                    currentVideo.coinedCount += coins;
+                    currentVideo.liked = true;
+                    updateMetaUi();
+                    Ui.notice(root, "已投出 " + coins + " 枚硬币！");
+                } else {
+                    Ui.notice(root, err != null ? err.getMessage() : "投币失败");
+                }
+            });
         });
     }
 
@@ -933,7 +1459,7 @@ public final class VideoPlayerActivity extends Activity {
                 UserProfile.FavFolder f = folders.get(i);
                 labels[i] = f.title + " (" + f.mediaCount + ")";
             }
-            TvDialog.choose(this, "收藏到收藏夹", null, labels, 0, favBtn, pick -> {
+            TvDialog.choose(this, "收藏到收藏夹", null, labels, 0, engageBtn, pick -> {
                 final UserProfile.FavFolder target = folders.get(pick);
                 Async.run(() -> App.get().api().favVideo(currentVideo.aid, target.id, true), (ok, e2) -> {
                     if (!isFinishing() && Boolean.TRUE.equals(ok)) {
@@ -961,12 +1487,12 @@ public final class VideoPlayerActivity extends Activity {
             labels[i] = playStream.describeQn(q);
             if (q == activeQn) curIdx = i;
         }
-        String hint = logged ? (vip ? "大会员超清画质已解锁" : "普通登录态最高 1080P，大会员解锁 1080P60 / 4K")
-                : "当前为游客模式，扫码登录可解锁更高码率与 4K 超清画质";
+        String hint = logged ? (vip ? "大会员超清画质已解锁" : "普通登录最高 1080P，大会员解锁 1080P60 / 4K")
+                : "游客模式 · 扫码登录可解锁 1080P / 4K 超清画质";
         TvDialog.choose(this, "切换清晰度", hint, labels, curIdx, qualityBtn, pick -> {
             targetQn = qns.get(pick);
             App.get().store().setPreferredQualityQn(targetQn);
-            saveWatchProgress();
+            saveWatchProgress(true);
             loadStreamAndDanmaku(++playGeneration, currentVideo, activeCid);
         });
     }
@@ -976,14 +1502,14 @@ public final class VideoPlayerActivity extends Activity {
         for (int i = 0; i < SPEED_VALUES.length; i++) {
             if (Math.abs(SPEED_VALUES[i] - normalSpeed) < 0.05f) cur = i;
         }
-        TvDialog.choose(this, "播放倍速", "提示：播放中长按遥控器右键 → 可随时临时 2.0x 倍速快进",
-                SPEED_LABELS, cur, speedBtn, pick -> {
+        TvDialog.choose(this, "播放倍速", "提示：全屏播放中长按右键 → 可临时 2.0x 倍速快进",
+                SPEED_LABELS, cur, moreBtn, pick -> {
                     normalSpeed = SPEED_VALUES[pick];
                     App.get().store().setSpeedIndex(pick);
                     if (player != null && !holdingFastForward) {
                         player.setPlaybackParameters(new PlaybackParameters(normalSpeed));
                     }
-                    speedBtn.setText(normalSpeed + "x");
+                    Ui.notice(root, "倍速已设为 " + SPEED_LABELS[pick]);
                 });
     }
 
@@ -1000,118 +1526,83 @@ public final class VideoPlayerActivity extends Activity {
                 "顶部固定弹幕\t" + (s.danmakuAllowTop() ? "显示" : "隐藏"),
                 "底部固定弹幕\t" + (s.danmakuAllowBottom() ? "显示" : "隐藏"),
                 "彩色弹幕\t" + (s.danmakuAllowColor() ? "保留原色" : "统一纯白"),
-                "强制重新同步弹幕库\t立即补齐"
+                "重新同步弹幕库\t立即补齐"
         };
-        TvDialog.options(this, "弹幕设置 (" + summary + ")",
-                "播放时按遥控器「上键 ↑」可一键快速开关弹幕", opts, -1, 0, dmSettingBtn, pick -> {
-                    switch (pick) {
-                        case 0:
-                            s.setDanmakuOn(!s.danmakuOn());
-                            applyDanmakuChange();
-                            break;
-                        case 1:
-                            TvDialog.choose(this, "显示区域", null, BiliDanmakuView.AREA_LABELS, s.danmakuArea(), dmSettingBtn, p -> {
-                                s.setDanmakuArea(p); applyDanmakuChange();
-                            });
-                            break;
-                        case 2:
-                            TvDialog.choose(this, "弹幕字号", null, BiliDanmakuView.SIZE_LABELS, s.danmakuSize(), dmSettingBtn, p -> {
-                                s.setDanmakuSize(p); applyDanmakuChange();
-                            });
-                            break;
-                        case 3:
-                            TvDialog.choose(this, "不透明度", null, BiliDanmakuView.ALPHA_LABELS, s.danmakuAlpha(), dmSettingBtn, p -> {
-                                s.setDanmakuAlpha(p); applyDanmakuChange();
-                            });
-                            break;
-                        case 4:
-                            TvDialog.choose(this, "滚动速度", null, BiliDanmakuView.SPEED_LABELS, s.danmakuSpeed(), dmSettingBtn, p -> {
-                                s.setDanmakuSpeed(p); applyDanmakuChange();
-                            });
-                            break;
-                        case 5:
-                            TvDialog.choose(this, "智能屏蔽等级", null, BiliDanmakuView.SHIELD_LABELS, s.danmakuShieldLevel(), dmSettingBtn, p -> {
-                                s.setDanmakuShieldLevel(p); applyDanmakuChange();
-                            });
-                            break;
-                        case 6:
-                            s.setDanmakuAllowTop(!s.danmakuAllowTop());
-                            applyDanmakuChange();
-                            break;
-                        case 7:
-                            s.setDanmakuAllowBottom(!s.danmakuAllowBottom());
-                            applyDanmakuChange();
-                            break;
-                        case 8:
-                            s.setDanmakuAllowColor(!s.danmakuAllowColor());
-                            applyDanmakuChange();
-                            break;
-                        case 9:
-                            if (currentVideo != null && activeCid > 0) {
-                                long pos = player != null ? player.getCurrentPosition() : 0L;
-                                App.get().api().danmaku().bootstrap(currentVideo.aid, activeCid, pos,
-                                        currentVideo.durationSec * 1000L, (tl, cnt, sum) -> {
-                                            topDanmakuBadge.setText(sum);
-                                            danmakuView.onTimelineDataGrew();
-                                            Ui.notice(root, sum);
-                                        });
-                            }
-                            break;
+        TvDialog.options(this, "弹幕偏好 (" + summary + ")", null, opts, -1, 0, moreBtn, pick -> {
+            switch (pick) {
+                case 0: s.setDanmakuOn(!s.danmakuOn()); applyDanmakuChange(); break;
+                case 1:
+                    TvDialog.choose(this, "显示区域", null, BiliDanmakuView.AREA_LABELS, s.danmakuArea(), moreBtn,
+                            p -> { s.setDanmakuArea(p); applyDanmakuChange(); });
+                    break;
+                case 2:
+                    TvDialog.choose(this, "弹幕字号", null, BiliDanmakuView.SIZE_LABELS, s.danmakuSize(), moreBtn,
+                            p -> { s.setDanmakuSize(p); applyDanmakuChange(); });
+                    break;
+                case 3:
+                    TvDialog.choose(this, "不透明度", null, BiliDanmakuView.ALPHA_LABELS, s.danmakuAlpha(), moreBtn,
+                            p -> { s.setDanmakuAlpha(p); applyDanmakuChange(); });
+                    break;
+                case 4:
+                    TvDialog.choose(this, "滚动速度", null, BiliDanmakuView.SPEED_LABELS, s.danmakuSpeed(), moreBtn,
+                            p -> { s.setDanmakuSpeed(p); applyDanmakuChange(); });
+                    break;
+                case 5:
+                    TvDialog.choose(this, "智能屏蔽等级", null, BiliDanmakuView.SHIELD_LABELS, s.danmakuShieldLevel(), moreBtn,
+                            p -> { s.setDanmakuShieldLevel(p); applyDanmakuChange(); });
+                    break;
+                case 6: s.setDanmakuAllowTop(!s.danmakuAllowTop()); applyDanmakuChange(); break;
+                case 7: s.setDanmakuAllowBottom(!s.danmakuAllowBottom()); applyDanmakuChange(); break;
+                case 8: s.setDanmakuAllowColor(!s.danmakuAllowColor()); applyDanmakuChange(); break;
+                case 9:
+                    if (currentVideo != null && activeCid > 0) {
+                        long pos = player != null ? player.getCurrentPosition() : 0L;
+                        App.get().api().danmaku().bootstrap(currentVideo.aid, activeCid, pos,
+                                currentVideo.durationSec * 1000L, (tl, cnt, sum) -> {
+                                    topDanmakuBadge.setText(sum);
+                                    danmakuView.onTimelineDataGrew();
+                                    Ui.notice(root, sum);
+                                });
                     }
-                });
+                    break;
+            }
+        });
     }
 
     private void applyDanmakuChange() {
         danmakuView.applySettings();
         updateMetaUi();
         if (activeTimeline != null) {
-            topDanmakuBadge.setText(App.get().store().danmakuOn() ? activeTimeline.statusSummary() : "弹幕已关闭");
-        }
-    }
-
-    private void openEpisodesDialog() {
-        if (currentVideo == null) return;
-        if (currentVideo.pages.size() > 1) {
-            String[] labels = new String[currentVideo.pages.size()];
-            for (int i = 0; i < currentVideo.pages.size(); i++) {
-                VideoItem.PagePart pt = currentVideo.pages.get(i);
-                labels[i] = "P" + pt.page + " · " + pt.partTitle + " (" + VideoItem.formatSeconds(pt.durationSec) + ")";
-            }
-            TvDialog.choose(this, "切换分P", null, labels, activePartIndex, episodeBtn, this::switchPartCid);
-        } else if (!currentVideo.ugcEpisodes.isEmpty()) {
-            final List<VideoItem> eps = currentVideo.ugcEpisodes;
-            String[] labels = new String[eps.size()];
-            int cur = 0;
-            for (int i = 0; i < eps.size(); i++) {
-                labels[i] = (i + 1) + ". " + eps.get(i).title;
-                if (!eps.get(i).bvid.isEmpty() && eps.get(i).bvid.equals(currentVideo.bvid)) cur = i;
-            }
-            TvDialog.choose(this, currentVideo.seasonTitle, null, labels, cur, episodeBtn, pick -> {
-                playlist.clear();
-                playlist.addAll(eps);
-                startVideoAt(pick);
-            });
+            topDanmakuBadge.setText(App.get().store().danmakuOn() ? activeTimeline.statusSummary() : "弹幕已关");
         }
     }
 
     private boolean ensureLogged() {
         if (App.get().api().loggedIn()) return true;
-        Ui.notice(root, "请先用手机哔哩哔哩扫码登录");
-        startActivity(new Intent(this, LoginActivity.class));
+        TvDialog.confirm(this, "需要登录 B 站账号",
+                "使用手机哔哩哔哩扫码登录后，即可点赞、投币、收藏并解锁 1080P60 / 4K 超清画质。",
+                "去扫码登录",
+                () -> startActivity(new Intent(this, LoginActivity.class)));
         return false;
     }
 
-    // ------------------------------------------------------------------ OSD 显示与遥控器事件
-    private void showInfoBannerBriefly() {
-        showOsd(false);
+    // ------------------------------------------------------------------ 分层 HUD 与遥控器按键总控
+    private void showBriefTopBanner() {
+        if (osdVisible) return;
+        handler.removeCallbacks(hideBriefBannerTask);
+        Ui.fadeIn(briefTopBanner, 130);
+        handler.postDelayed(hideBriefBannerTask, 2600L);
     }
 
     private void showOsd(boolean focusControls) {
+        handler.removeCallbacks(hideBriefBannerTask);
+        briefTopBanner.setVisibility(View.GONE);
+        miniScrubBox.setVisibility(View.GONE);
         osdVisible = true;
         danmakuView.setTopInsetPx(Ui.dp(this, 62));
-        Ui.fadeIn(osdLayer, 150);
+        Ui.fadeIn(osdLayer, 140);
         if (focusControls) {
-            playPauseBtn.post(playPauseBtn::requestFocus);
+            playPauseBtn.post(() -> Ui.forceFocus(playPauseBtn));
         }
         bumpOsdTimer();
     }
@@ -1121,12 +1612,14 @@ public final class VideoPlayerActivity extends Activity {
         if (!osdVisible) return;
         osdVisible = false;
         danmakuView.setTopInsetPx(0);
-        Ui.fadeOut(osdLayer, 160);
+        Ui.fadeOut(osdLayer, 140);
     }
 
     private void bumpOsdTimer() {
         handler.removeCallbacks(hideOsdTask);
-        handler.postDelayed(hideOsdTask, OSD_TIMEOUT_MS);
+        if (!pausedByUser) {
+            handler.postDelayed(hideOsdTask, OSD_TIMEOUT_MS);
+        }
     }
 
     @Override
@@ -1137,7 +1630,15 @@ public final class VideoPlayerActivity extends Activity {
         int key = event.getKeyCode();
         int action = event.getAction();
 
-        // 返回键：先收起 OSD 控制层，再退出播放器
+        if (isQueueDrawerOpen()) {
+            if (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_ESCAPE || key == KeyEvent.KEYCODE_BUTTON_B) {
+                if (action == KeyEvent.ACTION_UP) closeQueueDrawer();
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
+
+        // 返回键：先关闭主控舱（若处于暂停则同时恢复播放或收起遮罩），再退出播放器并保存记忆
         if (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_ESCAPE || key == KeyEvent.KEYCODE_BUTTON_B) {
             if (action == KeyEvent.ACTION_DOWN) {
                 if (event.getRepeatCount() == 0) backDown = true;
@@ -1147,38 +1648,77 @@ public final class VideoPlayerActivity extends Activity {
                 boolean fire = backDown && !event.isCanceled();
                 backDown = false;
                 if (fire) {
-                    if (osdVisible) hideOsd();
-                    else finish();
+                    if (osdVisible) {
+                        hideOsd();
+                        if (pausedByUser && player != null) {
+                            pausedByUser = false;
+                            player.setPlayWhenReady(true);
+                        }
+                    } else {
+                        saveWatchProgress(true);
+                        finish();
+                    }
                 }
                 return true;
             }
             return true;
         }
 
-        // 菜单键 / 设置键：直接唤起弹幕与清晰度快捷设置
-        if (key == KeyEvent.KEYCODE_MENU || key == KeyEvent.KEYCODE_SETTINGS) {
-            if (action == KeyEvent.ACTION_UP) openDanmakuSettingsDialog();
+        // 菜单键 / 设置键：不暂停直接开合主控舱
+        if (key == KeyEvent.KEYCODE_MENU || key == KeyEvent.KEYCODE_SETTINGS || key == KeyEvent.KEYCODE_INFO) {
+            if (action == KeyEvent.ACTION_UP) {
+                if (osdVisible) hideOsd();
+                else showOsd(true);
+            }
             return true;
         }
 
-        // 媒体专用播放暂停键
+        // 专用媒体快捷键
         if (key == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
-            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) togglePlayPause();
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && player != null) {
+                boolean wantPlay = !player.isPlaying();
+                pausedByUser = !wantPlay;
+                player.setPlayWhenReady(wantPlay);
+                if (!wantPlay) showOsd(true); else hideOsd();
+            }
+            return true;
+        }
+        if (key == KeyEvent.KEYCODE_MEDIA_NEXT || key == KeyEvent.KEYCODE_CHANNEL_DOWN) {
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) switchAdjacentVideo(1, true);
+            return true;
+        }
+        if (key == KeyEvent.KEYCODE_MEDIA_PREVIOUS || key == KeyEvent.KEYCODE_CHANNEL_UP) {
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) switchAdjacentVideo(-1, true);
             return true;
         }
 
-        // OSD 已展开时交给控制按钮焦点系统处理，并自动续期隐藏计时器
+        // 主控舱已展开：交由 7 键焦点导航
         if (osdVisible) {
             if (action == KeyEvent.ACTION_DOWN) bumpOsdTimer();
             return super.dispatchKeyEvent(event);
         }
 
-        // ---------------- 以下为沉浸式全屏无遮罩状态下的遥控器手势 ----------------
+        // ---------------- 沉浸式全屏播放手势 ----------------
+        // 1. 上下键秒切上/下一条视频
+        if (key == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                switchAdjacentVideo(1, true);
+            }
+            return true;
+        }
+        if (key == KeyEvent.KEYCODE_DPAD_UP) {
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                switchAdjacentVideo(-1, true);
+            }
+            return true;
+        }
+
+        // 2. 右键：短按累加快进 +10s，长按临时 2.0x 倍速快进
         if (key == KeyEvent.KEYCODE_DPAD_RIGHT) {
             if (action == KeyEvent.ACTION_DOWN) {
                 if (event.getRepeatCount() == 0) {
                     rightKeyDown = true;
-                    handler.postDelayed(holdRightBoostTask, 380L);
+                    handler.postDelayed(holdRightBoostTask, 340L);
                 }
                 return true;
             }
@@ -1186,49 +1726,50 @@ public final class VideoPlayerActivity extends Activity {
                 boolean wasBoost = holdingFastForward;
                 rightKeyDown = false;
                 releaseTempSpeedBoost();
-                if (!wasBoost) stepSeek(10_000L);
+                if (!wasBoost) queueAccumulatedScrub(10_000L);
                 return true;
             }
             return true;
         }
 
+        // 3. 左键：累加防抖快退 -10s（长按加速 -25s）
         if (key == KeyEvent.KEYCODE_DPAD_LEFT) {
             if (action == KeyEvent.ACTION_DOWN) {
-                stepSeek(event.getRepeatCount() > 2 ? -25_000L : -10_000L);
+                queueAccumulatedScrub(event.getRepeatCount() > 2 ? -25_000L : -10_000L);
                 return true;
             }
             return true;
         }
 
+        // 4. 确认键 OK：短按「暂停 + 弹出主控舱（焦点在继续键，再按 OK 即刻续播收起）」；长按「不暂停唤起主控舱」
         if (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_NUMPAD_ENTER) {
             if (action == KeyEvent.ACTION_DOWN) {
                 if (event.getRepeatCount() == 0) {
                     okKeyDown = true;
                     okLongHandled = false;
-                } else if (okKeyDown && !okLongHandled && event.getRepeatCount() >= 3) {
-                    okLongHandled = true;
-                    if (App.get().api().loggedIn()) doTripleCombo();
-                    else openDanmakuSettingsDialog();
+                    handler.removeCallbacks(holdOkMenuTask);
+                    handler.postDelayed(holdOkMenuTask, 380L);
                 }
                 return true;
             }
             if (action == KeyEvent.ACTION_UP) {
+                handler.removeCallbacks(holdOkMenuTask);
                 boolean tap = okKeyDown && !okLongHandled && !event.isCanceled();
                 okKeyDown = false;
                 okLongHandled = false;
-                if (tap) togglePlayPause();
+                if (tap && player != null) {
+                    if (player.isPlaying()) {
+                        pausedByUser = true;
+                        player.setPlayWhenReady(false);
+                        showOsd(true);
+                    } else {
+                        pausedByUser = false;
+                        player.setPlayWhenReady(true);
+                        hideOsd();
+                    }
+                }
                 return true;
             }
-            return true;
-        }
-
-        if (action == KeyEvent.ACTION_DOWN && key == KeyEvent.KEYCODE_DPAD_UP) {
-            toggleDanmakuQuick();
-            return true;
-        }
-
-        if (action == KeyEvent.ACTION_DOWN && key == KeyEvent.KEYCODE_DPAD_DOWN) {
-            showOsd(true);
             return true;
         }
 
@@ -1239,14 +1780,15 @@ public final class VideoPlayerActivity extends Activity {
     protected void onPause() {
         super.onPause();
         releaseTempSpeedBoost();
-        saveWatchProgress();
+        if (pendingScrubTargetMs >= 0L) commitAccumulatedScrub();
+        saveWatchProgress(true);
         if (player != null) player.setPlayWhenReady(false);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (player != null && pauseBadge.getVisibility() != View.VISIBLE) {
+        if (player != null && !pausedByUser) {
             player.setPlayWhenReady(true);
         }
         danmakuView.applySettings();
@@ -1255,7 +1797,7 @@ public final class VideoPlayerActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
-        saveWatchProgress();
+        saveWatchProgress(true);
         if (player != null) {
             player.release();
             player = null;

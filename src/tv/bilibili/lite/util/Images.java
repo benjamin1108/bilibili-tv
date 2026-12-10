@@ -27,22 +27,41 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
- * 轻量图片异步加载与 LRU 缓存器（针对 B 站 hdslb.com 图床自动补全 https 与尺寸裁剪后缀）及本地二维码生成器。
+ * 轻量图片异步加载与 LRU 缓存器（前景可见图优先队列 + 切页瞬时丢弃过期请求 + 独立低优预取池）及本地二维码生成器。
  */
 public final class Images {
-    private static final ExecutorService IMAGE_POOL = Executors.newFixedThreadPool(4, r -> {
+    private static final ExecutorService IMAGE_POOL = Executors.newFixedThreadPool(6, r -> {
         Thread t = new Thread(r, "bilitv-img");
-        t.setPriority(Thread.MIN_PRIORITY);
+        t.setPriority(Thread.NORM_PRIORITY - 1);
         t.setDaemon(true);
         return t;
     });
+    private static final ThreadPoolExecutor PREFETCH_POOL = createPrefetchPool();
+
+    private static ThreadPoolExecutor createPrefetchPool() {
+        ThreadPoolExecutor tp = new ThreadPoolExecutor(
+                2, 2, 30L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(16),
+                r -> {
+                    Thread t = new Thread(r, "bilitv-img-pf");
+                    t.setPriority(Thread.MIN_PRIORITY);
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+        tp.allowCoreThreadTimeOut(true);
+        return tp;
+    }
     private static final int MAX_IMAGE_BYTES = 6 * 1024 * 1024;
-    private static final int CACHE_BYTES = (int) Math.min(24L * 1024 * 1024,
-            Math.max(8L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 10L));
+    private static final int CACHE_BYTES = (int) Math.min(36L * 1024 * 1024,
+            Math.max(12L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 7L));
 
     private static final LruCache<String, Bitmap> CACHE = new LruCache<String, Bitmap>(CACHE_BYTES) {
         @Override
@@ -59,6 +78,15 @@ public final class Images {
 
     public static long usedBytes() {
         return CACHE.size();
+    }
+
+    public static void prefetch(final String rawUrl, final int widthPx) {
+        final String url = optimizeBiliImageUrl(rawUrl, widthPx);
+        if (url.isEmpty()) return;
+        final String key = url + "#" + widthPx + "#0";
+        Bitmap cached = CACHE.get(key);
+        if (cached != null && !cached.isRecycled()) return;
+        PREFETCH_POOL.execute(() -> fetchAndDecode(url, key, widthPx, 0));
     }
 
     public static void load(final String rawUrl, final ImageView view, final int widthPx, final int radiusPx) {
@@ -80,6 +108,8 @@ public final class Images {
         view.setImageDrawable(null);
         final String finalUrl = url;
         IMAGE_POOL.execute(() -> {
+            // Fast-abort stale queued loads from previous tabs/categories before touching network I/O
+            if (!key.equals(view.getTag())) return;
             final Bitmap loaded = fetchAndDecode(finalUrl, key, widthPx, radiusPx);
             Async.ui(() -> {
                 if (loaded != null && !loaded.isRecycled() && key.equals(view.getTag())) {

@@ -59,12 +59,15 @@ public final class AccountPickerActivity extends Activity {
         LinearLayout brand = Ui.row(this);
         brand.addView(Ui.brandIcon(this, 42), Ui.lp(Ui.dp(this, 42), Ui.dp(this, 42)));
         brand.addView(Ui.wordmark(this, 21), Ui.margin(-2, -2, Ui.dp(this, 12), 0, 0, 0));
-        center.addView(brand);
+        center.addView(brand, Ui.lp(-2, -2));
 
-        center.addView(Ui.bold(this, "谁在观看？", 28f, Ui.TEXT),
-                Ui.margin(-2, -2, 0, Ui.dp(this, 18), 0, Ui.dp(this, 6)));
-        center.addView(Ui.text(this, "已保存账号免扫码 0 秒直切 · 观看历史与推荐去重严格按账号隔离",
-                13.5f, Ui.TEXT_3, false), Ui.margin(-2, -2, 0, 0, 0, Ui.dp(this, 28)));
+        TextView whoTitle = Ui.bold(this, "谁在观看？", 28f, Ui.TEXT);
+        whoTitle.setGravity(Gravity.CENTER);
+        center.addView(whoTitle, Ui.margin(-2, -2, 0, Ui.dp(this, 18), 0, Ui.dp(this, 6)));
+        TextView whoSub = Ui.text(this, "已保存账号免扫码 0 秒直切 · 观看历史与推荐去重严格按账号隔离",
+                13.5f, Ui.TEXT_3, false);
+        whoSub.setGravity(Gravity.CENTER);
+        center.addView(whoSub, Ui.margin(-2, -2, 0, 0, 0, Ui.dp(this, 28)));
 
         HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
@@ -72,7 +75,7 @@ public final class AccountPickerActivity extends Activity {
         cardsRow = Ui.row(this);
         cardsRow.setGravity(Gravity.CENTER);
         hs.addView(cardsRow);
-        center.addView(hs);
+        center.addView(hs, Ui.lp(-2, -2));
 
         removeBtn = Ui.action(this, "移除账号", IconView.TRASH, false);
         removeBtn.setVisibility(View.INVISIBLE);
@@ -89,7 +92,7 @@ public final class AccountPickerActivity extends Activity {
         });
         center.addView(removeBtn, Ui.margin(-2, Ui.dp(this, 42), 0, Ui.dp(this, 26), 0, 0));
 
-        root.addView(center, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        root.addView(center, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
         setContentView(root);
     }
 

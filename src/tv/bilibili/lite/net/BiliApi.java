@@ -14,12 +14,15 @@ import tv.bilibili.lite.util.PlayRoute;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -221,20 +224,87 @@ public final class BiliApi {
         return out;
     }
 
-    /** 分区最新动态视频（如 1=动画, 4=游戏, 36=知识, 188=科技数码, 181=影视, 3=音乐, 211=美食, 119=鬼畜, 160=生活, 234=运动）。 */
+    /**
+     * 分区热门与最新活跃投稿流（兼容 B 站 2026 线上接口）：
+     * 旧版 dynamic/region 已全线下线返回 -404；现改为按分区核心二级子分区拉取 newlist_rank 近 7 日活跃稿件并交错去重，
+     * 若盒子系统时钟未同步导致日期区间为空，自动无缝兜底至 ranking/v2 分区排行榜。
+     */
     public List<VideoItem> regionFeed(int rid, int page) throws Exception {
-        Http.Resp r = Http.get("https://api.bilibili.com/x/web-interface/dynamic/region?ps=20&pn="
-                + Math.max(1, page) + "&rid=" + rid, null, cookies);
-        JSONObject d = new JSONObject(r.text).optJSONObject("data");
-        List<VideoItem> out = new ArrayList<>();
-        if (d == null) return out;
-        JSONArray archives = d.optJSONArray("archives");
-        if (archives == null) return out;
-        for (int i = 0; i < archives.length(); i++) {
-            VideoItem v = parseStandardArchive(archives.optJSONObject(i));
-            if (v != null) out.add(v);
+        wbi.ensureDeviceCookies();
+        int[] subTids = mapRegionSubTids(rid);
+        int pn = Math.max(1, page);
+
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyyMMdd", Locale.US);
+        fmt.setTimeZone(TimeZone.getTimeZone("GMT+8"));
+        Calendar cal = Calendar.getInstance(TimeZone.getTimeZone("GMT+8"));
+        String timeTo = fmt.format(cal.getTime());
+        cal.add(Calendar.DAY_OF_YEAR, -7);
+        String timeFrom = fmt.format(cal.getTime());
+
+        List<VideoItem> primary = fetchNewlistRank(subTids[0], pn, 16, timeFrom, timeTo);
+        List<VideoItem> secondary = subTids.length > 1
+                ? fetchNewlistRank(subTids[1], pn, 12, timeFrom, timeTo)
+                : new ArrayList<VideoItem>();
+
+        List<VideoItem> merged = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        int maxLen = Math.max(primary.size(), secondary.size());
+        for (int i = 0; i < maxLen; i++) {
+            if (i < primary.size()) {
+                VideoItem v = primary.get(i);
+                if (!v.canonicalId().isEmpty() && seen.add(v.canonicalId())) merged.add(v);
+            }
+            if (i < secondary.size()) {
+                VideoItem v = secondary.get(i);
+                if (!v.canonicalId().isEmpty() && seen.add(v.canonicalId())) merged.add(v);
+            }
         }
+        if (!merged.isEmpty()) return merged;
+
+        // 兜底：若盒子本地系统时钟异常或当页无结果，回退至 WBI 分区排行榜
+        if (pn == 1) {
+            return rankingFeed(rid);
+        }
+        return merged;
+    }
+
+    private List<VideoItem> fetchNewlistRank(int cateId, int page, int pageSize,
+                                             String timeFrom, String timeTo) {
+        List<VideoItem> out = new ArrayList<>();
+        try {
+            String url = "https://api.bilibili.com/x/web-interface/newlist_rank?search_type=video&view_type=hot_rank"
+                    + "&cate_id=" + cateId
+                    + "&page=" + page
+                    + "&pagesize=" + pageSize
+                    + "&time_from=" + timeFrom
+                    + "&time_to=" + timeTo;
+            Http.Resp r = Http.get(url, null, cookies);
+            JSONObject root = new JSONObject(r.text);
+            JSONObject d = root.optJSONObject("data");
+            JSONArray arr = d == null ? null : d.optJSONArray("result");
+            if (arr == null) return out;
+            for (int i = 0; i < arr.length(); i++) {
+                VideoItem v = parseStandardArchive(arr.optJSONObject(i));
+                if (v != null && (!v.bvid.isEmpty() || v.aid > 0)) out.add(v);
+            }
+        } catch (Exception ignored) {}
         return out;
+    }
+
+    private static int[] mapRegionSubTids(int rid) {
+        switch (rid) {
+            case 1:   return new int[]{24, 27};   // 动画：MAD·AMV + 综合
+            case 4:   return new int[]{17, 171};  // 游戏：单机游戏 + 电子竞技
+            case 36:  return new int[]{201, 124}; // 知识：科学科普 + 社科·法律·心理
+            case 188: return new int[]{95, 230};  // 科技：数码 + 软件应用
+            case 181: return new int[]{182, 183}; // 影视：影视杂谈 + 影视剪辑
+            case 3:   return new int[]{28, 31};   // 音乐：原创音乐 + 翻唱
+            case 211: return new int[]{76, 212};  // 美食：美食制作 + 美食侦探
+            case 119: return new int[]{22, 26};   // 鬼畜：鬼畜调教 + 音MAD
+            case 160: return new int[]{138, 21};  // 生活：搞笑 + 日常
+            case 234: return new int[]{235, 164}; // 运动：篮球·足球 + 健身
+            default:  return new int[]{rid};
+        }
     }
 
     // ------------------------------------------------------------------ 3. 热门 / 排行榜 / 每周必看 / 入站必刷
@@ -376,30 +446,30 @@ public final class BiliApi {
 
     // ------------------------------------------------------------------ 5. 直播分区与多协议直播源
     public List<LiveRoom> liveRooms(int parentAreaId, int page) throws Exception {
+        wbi.ensureDeviceCookies();
         Map<String, String> headers = Http.map("Referer", "https://live.bilibili.com/");
-        String url;
-        Map<String, String> p = new LinkedHashMap<>();
-        p.put("page", String.valueOf(Math.max(1, page)));
-        p.put("page_size", "20");
-        p.put("platform", "web");
+        int pn = Math.max(1, page);
+        JSONObject root;
         if (parentAreaId <= 0) {
+            Map<String, String> p = new LinkedHashMap<>();
+            p.put("page", String.valueOf(pn));
+            p.put("page_size", "20");
+            p.put("platform", "web");
             String base = "https://api.live.bilibili.com/xlive/web-interface/v1/second/getUserRecommend";
-            url = base + "?" + wbi.signQuery(p);
+            Http.Resp r = Http.get(base + "?" + wbi.signQuery(p), headers, cookies);
+            root = new JSONObject(r.text);
+            if (root.optInt("code", -1) != 0) {
+                wbi.invalidate();
+                r = Http.get(base + "?" + wbi.signQuery(p), headers, cookies);
+                root = new JSONObject(r.text);
+            }
         } else {
-            p.put("parent_area_id", String.valueOf(parentAreaId));
-            p.put("area_id", "0");
-            p.put("sort_type", "online");
-            String base = "https://api.live.bilibili.com/xlive/web-interface/v1/second/getList";
-            url = base + "?" + wbi.signQuery(p);
-        }
-        Http.Resp r = Http.get(url, headers, cookies);
-        JSONObject root = new JSONObject(r.text);
-        if (root.optInt("code", -1) == -352) {
-            wbi.invalidate();
-            String base = parentAreaId <= 0
-                    ? "https://api.live.bilibili.com/xlive/web-interface/v1/second/getUserRecommend"
-                    : "https://api.live.bilibili.com/xlive/web-interface/v1/second/getList";
-            r = Http.get(base + "?" + wbi.signQuery(p), headers, cookies);
+            // 直播子分区：room/v3/area/getRoomList 稳定免 -352 风控拦截
+            String v3Url = "https://api.live.bilibili.com/room/v3/area/getRoomList?platform=web"
+                    + "&parent_area_id=" + parentAreaId
+                    + "&cate_id=0&area_id=0&sort_type=online"
+                    + "&page=" + pn + "&page_size=20&tag_version=1";
+            Http.Resp r = Http.get(v3Url, headers, cookies);
             root = new JSONObject(r.text);
         }
         JSONObject d = root.optJSONObject("data");
@@ -579,6 +649,21 @@ public final class BiliApi {
                 }
             }
         } catch (Exception ignored) {}
+        if (out.isEmpty()) {
+            try {
+                Http.Resp r = Http.get("https://s.search.bilibili.com/main/hotword", null, cookies);
+                JSONArray list = new JSONObject(r.text).optJSONArray("list");
+                if (list != null) {
+                    for (int i = 0; i < list.length(); i++) {
+                        JSONObject o = list.optJSONObject(i);
+                        if (o != null) {
+                            String kw = o.optString("keyword", o.optString("show_name", "")).trim();
+                            if (!kw.isEmpty()) out.add(kw);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
         return out;
     }
 
@@ -1309,6 +1394,11 @@ public final class BiliApi {
             v.favCount = stat.optLong("favorite", 0);
             v.shareCount = stat.optLong("share", 0);
             v.replyCount = stat.optLong("reply", 0);
+        } else {
+            v.viewCount = parseHumanCount(o.optString("play", "0"));
+            v.danmakuCount = o.optLong("video_review", o.optLong("danmaku", 0));
+            v.favCount = o.optLong("favorites", 0);
+            v.replyCount = o.optLong("review", 0);
         }
 
         JSONObject rcmd = o.optJSONObject("rcmd_reason");

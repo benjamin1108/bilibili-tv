@@ -50,6 +50,8 @@ public final class VideoItem {
     public String badge = "";
     public long progressSec;
     public long viewedAt;
+    public int lastPartIndex;
+    public int partCount;
 
     public String seasonTitle = "";
     public final List<PagePart> pages = new ArrayList<>();
@@ -156,6 +158,8 @@ public final class VideoItem {
             o.put("danmakuCount", danmakuCount);
             o.put("progressSec", progressSec);
             o.put("viewedAt", viewedAt);
+            o.put("lastPartIndex", lastPartIndex);
+            o.put("partCount", Math.max(partCount, pages.size()));
         } catch (Exception ignored) {}
         return o;
     }
@@ -179,6 +183,8 @@ public final class VideoItem {
         v.danmakuCount = o.optLong("danmakuCount", 0);
         v.progressSec = o.optLong("progressSec", 0);
         v.viewedAt = o.optLong("viewedAt", 0);
+        v.lastPartIndex = o.optInt("lastPartIndex", 0);
+        v.partCount = o.optInt("partCount", 0);
         return v.canonicalId().isEmpty() ? null : v;
     }
 

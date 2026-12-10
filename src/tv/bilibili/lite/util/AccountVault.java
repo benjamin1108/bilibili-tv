@@ -226,7 +226,7 @@ public final class AccountVault {
         rec.snapshot = cs.exportSnapshot();
         activeId = rec.id;
         saveLocked();
-        PlaybackMemory.clearAll();
+        if (store != null) PlaybackMemory.hydrateFromHistory(store.localHistory());
         Diag.i("account", "committed account id=" + rec.id + " name=" + rec.displayName());
         return AccountRecord.fromJson(rec.toJson());
     }
@@ -241,6 +241,7 @@ public final class AccountVault {
         saveLocked();
         api.restoreAccountSnapshot(target.snapshot);
         PlaybackMemory.clearAll();
+        if (store != null) PlaybackMemory.hydrateFromHistory(store.localHistory());
         Diag.i("account", "switched to account id=" + target.id + " name=" + target.displayName());
         return api.loggedIn();
     }
@@ -253,6 +254,7 @@ public final class AccountVault {
         saveLocked();
         api.logoutCurrentSessionOnly();
         PlaybackMemory.clearAll();
+        if (store != null) PlaybackMemory.hydrateFromHistory(store.localHistory());
     }
 
     public synchronized void beginAddAccount() {

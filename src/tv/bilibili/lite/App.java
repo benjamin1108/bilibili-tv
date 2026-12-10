@@ -7,6 +7,7 @@ import android.os.Bundle;
 import tv.bilibili.lite.net.BiliApi;
 import tv.bilibili.lite.util.AccountVault;
 import tv.bilibili.lite.util.Diag;
+import tv.bilibili.lite.util.PlaybackMemory;
 import tv.bilibili.lite.util.ShareHub;
 import tv.bilibili.lite.util.Store;
 
@@ -48,6 +49,7 @@ public final class App extends Application {
         api = new BiliApi(this);
         accounts = new AccountVault(this, api, store);
         accounts.syncCurrentSessionToVault();
+        PlaybackMemory.hydrateFromHistory(store.localHistory());
 
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             @Override public void onActivityCreated(Activity a, Bundle b) { currentActivity = a; }

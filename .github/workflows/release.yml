@@ -32,7 +32,7 @@ jobs:
         run: |
           VERSION_NAME="${GITHUB_REF_NAME#v}"
           if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
-            VERSION_NAME="1.0.0"
+            VERSION_NAME="1.1.1"
           fi
           BILI_VERSION_NAME="$VERSION_NAME" sh build.sh
 

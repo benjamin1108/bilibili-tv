@@ -2,8 +2,9 @@ package tv.bilibili.lite;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.graphics.Typeface;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.FocusFinder;
 import android.view.Gravity;
@@ -17,6 +18,7 @@ import android.widget.TextView;
 
 import tv.bilibili.lite.model.LiveRoom;
 import tv.bilibili.lite.model.VideoItem;
+import tv.bilibili.lite.ui.IconView;
 import tv.bilibili.lite.ui.Ui;
 import tv.bilibili.lite.ui.page.DynamicPage;
 import tv.bilibili.lite.ui.page.HomePage;
@@ -30,17 +32,19 @@ import tv.bilibili.lite.ui.page.ShellPage;
 import tv.bilibili.lite.util.AccountVault;
 import tv.bilibili.lite.util.Async;
 import tv.bilibili.lite.util.Images;
+import tv.bilibili.lite.util.PlaybackMemory;
 import tv.bilibili.lite.util.ShareHub;
 import tv.bilibili.lite.util.Store;
 import tv.bilibili.lite.util.Theme;
 
 /**
- * 哔哩哔哩 TV 主界面：
- * 顶部七大网页全量分区胶囊导航栏（推荐 / 热门 / 番剧影视 / 直播 / 动态 / 搜索 / 我的）+ 右上角账号快捷入口。
+ * 哔哩哔哩 TV 主舞台：
+ * - 极简固定顶栏（左品牌标 · 中七大频道无抖动防抖切换 · 右本次会话「继续播放」胶囊 + 账号胶囊）；
+ * - 频道焦点横扫 0ms 高亮响应 + 100ms 页面延迟挂载，彻底消除顶栏连续按左右键卡顿。
  */
 public final class MainActivity extends Activity implements ShellHost {
-    private static final int TOP_BAR_H_DP = 58;
-    private static final String[] TAB_NAMES = {"推荐", "热门", "番剧影视", "直播", "动态", "搜索", "我的"};
+    private static final int TOP_BAR_H_DP = 54;
+    private static final String[] TAB_NAMES = {"推荐", "热门", "番剧", "直播", "动态", "搜索", "我的"};
     private static final int TAB_HOME = 0, TAB_HOT = 1, TAB_PGC = 2,
             TAB_LIVE = 3, TAB_DYNAMIC = 4, TAB_SEARCH = 5, TAB_ME = 6;
 
@@ -48,6 +52,7 @@ public final class MainActivity extends Activity implements ShellHost {
     private FrameLayout topBar;
     private LinearLayout tabGroup;
     private FrameLayout pageHost;
+    private TextView resumePill;
     private LinearLayout userPill;
     private ImageView userAvatar;
     private TextView userLabel;
@@ -58,7 +63,16 @@ public final class MainActivity extends Activity implements ShellHost {
     private final ShellPage[] pages = new ShellPage[TAB_NAMES.length];
     private final View[] lastContentFocus = new View[TAB_NAMES.length];
 
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private int selected = TAB_HOME;
+    private int pendingHoverTab = -1;
+    private final Runnable commitHoverTabTask = () -> {
+        if (pendingHoverTab >= 0 && pendingHoverTab != selected && !isFinishing()) {
+            selectTab(pendingHoverTab, false);
+        }
+        pendingHoverTab = -1;
+    };
+
     private boolean backDown;
     private long lastBackPressMs;
 
@@ -66,7 +80,6 @@ public final class MainActivity extends Activity implements ShellHost {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         App.get().accounts().syncCurrentSessionToVault();
-        // 若本机保存了 2 个及以上账号且本次冷启动未选号，展示「谁在观看？」多账号选择页；否则直接进首页不拦截游客
         if (savedInstanceState == null && !App.isColdStartPicked() && App.get().accounts().count() >= 2) {
             startActivity(new Intent(this, AccountPickerActivity.class)
                     .putExtra(AccountPickerActivity.EXTRA_COLD_START, true));
@@ -94,6 +107,7 @@ public final class MainActivity extends Activity implements ShellHost {
     protected void onResume() {
         super.onResume();
         refreshUserPill();
+        refreshResumePill();
         if (pages[selected] != null) {
             pages[selected].onShow();
         }
@@ -101,6 +115,12 @@ public final class MainActivity extends Activity implements ShellHost {
             Ui.forceFocus(tabViews[selected]);
         }
         bindLanShareHub();
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 
     @Override
@@ -164,18 +184,17 @@ public final class MainActivity extends Activity implements ShellHost {
         root = new FrameLayout(this);
         root.setBackgroundColor(Ui.BG);
 
-        // 顶部常驻导航栏
         topBar = new FrameLayout(this);
         topBar.setBackgroundColor(Ui.BG);
         Ui.padding(topBar, 38, 0, 38, 0);
 
-        // 左上角 B 站品牌标识
+        // 左上角品牌标识
         LinearLayout brand = Ui.row(this);
-        brand.addView(Ui.brandIcon(this, 32), Ui.lp(Ui.dp(this, 32), Ui.dp(this, 32)));
-        brand.addView(Ui.wordmark(this, 16.5f), Ui.margin(-2, -2, Ui.dp(this, 10), 0, 0, 0));
+        brand.addView(Ui.brandIcon(this, 30), Ui.lp(Ui.dp(this, 30), Ui.dp(this, 30)));
+        brand.addView(Ui.wordmark(this, 16f), Ui.margin(-2, -2, Ui.dp(this, 9), 0, 0, 0));
         topBar.addView(brand, new FrameLayout.LayoutParams(-2, -2, Gravity.LEFT | Gravity.CENTER_VERTICAL));
 
-        // 居中七大分区胶囊组
+        // 居中七大频道导航
         tabGroup = Ui.row(this);
         tabGroup.setGravity(Gravity.CENTER_VERTICAL);
         for (int i = 0; i < TAB_NAMES.length; i++) {
@@ -195,7 +214,7 @@ public final class MainActivity extends Activity implements ShellHost {
 
             View line = new View(this);
             FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(
-                    Ui.dp(this, 20), Ui.dp(this, 3), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                    Ui.dp(this, 18), Ui.dp(this, 2.5f), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
             llp.bottomMargin = Ui.dp(this, 2);
             tab.addView(line, llp);
 
@@ -204,16 +223,19 @@ public final class MainActivity extends Activity implements ShellHost {
             tabLines[i] = line;
 
             tab.setOnFocusChangeListener((v, has) -> {
+                paintTabs();
                 if (has && selected != idx) {
-                    selectTab(idx, false);
-                } else {
-                    paintTabs();
+                    pendingHoverTab = idx;
+                    handler.removeCallbacks(commitHoverTabTask);
+                    handler.postDelayed(commitHoverTabTask, 105L);
                 }
             });
             tab.setOnClickListener(v -> {
+                handler.removeCallbacks(commitHoverTabTask);
+                pendingHoverTab = -1;
                 if (selected == idx && pages[idx] != null) {
                     pages[idx].refresh();
-                    notice("正在刷新「" + TAB_NAMES[idx] + "」…");
+                    notice("已刷新「" + TAB_NAMES[idx] + "」");
                 } else {
                     selectTab(idx, true);
                 }
@@ -221,7 +243,10 @@ public final class MainActivity extends Activity implements ShellHost {
             tab.setOnKeyListener((v, keyCode, event) -> {
                 if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
                 if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                    enterCurrentPage();
+                    handler.removeCallbacks(commitHoverTabTask);
+                    pendingHoverTab = -1;
+                    if (selected != idx) selectTab(idx, true);
+                    else enterCurrentPage();
                     return true;
                 }
                 if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && idx > 0) {
@@ -229,27 +254,67 @@ public final class MainActivity extends Activity implements ShellHost {
                     return true;
                 }
                 if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                    if (idx < tabViews.length - 1) Ui.forceFocus(tabViews[idx + 1]);
-                    else Ui.forceFocus(userPill);
+                    if (idx < tabViews.length - 1) {
+                        Ui.forceFocus(tabViews[idx + 1]);
+                    } else if (resumePill != null && resumePill.getVisibility() == View.VISIBLE) {
+                        Ui.forceFocus(resumePill);
+                    } else {
+                        Ui.forceFocus(userPill);
+                    }
                     return true;
                 }
                 return false;
             });
-            tabGroup.addView(tab, Ui.margin(-2, Ui.dp(this, 36), i == 0 ? 0 : Ui.dp(this, 6), 0, 0, 0));
+            tabGroup.addView(tab, Ui.margin(-2, Ui.dp(this, 34), i == 0 ? 0 : Ui.dp(this, 4), 0, 0, 0));
         }
         topBar.addView(tabGroup, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
-        // 右上角登录/用户状态胶囊
+        // 右上角：本次冷启动会话「继续播放」胶囊 + 用户胶囊
+        LinearLayout rightGroup = Ui.row(this);
+
+        resumePill = Ui.action(this, "继续播放", IconView.PLAY, true);
+        resumePill.setMinHeight(Ui.dp(this, 34));
+        Ui.padding(resumePill, 13, 0, 14, 0);
+        resumePill.setTextSize(12.5f);
+        resumePill.setMaxWidth(Ui.dp(this, 168));
+        resumePill.setVisibility(View.GONE);
+        resumePill.setOnClickListener(v -> {
+            PlaybackMemory.Record rec = PlaybackMemory.sessionLast();
+            if (rec != null) {
+                VideoPlayerActivity.openSingle(this, rec.toVideoItem());
+            }
+        });
+        resumePill.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                    Ui.forceFocus(tabViews[tabViews.length - 1]);
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    Ui.forceFocus(userPill);
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    enterCurrentPage();
+                    return true;
+                }
+            }
+            return false;
+        });
+        rightGroup.addView(resumePill, Ui.margin(-2, Ui.dp(this, 34), 0, 0, Ui.dp(this, 8), 0));
+
         userPill = Ui.row(this);
         userPill.setFocusable(true);
         userPill.setClickable(true);
         Ui.disableDefaultHighlight(userPill);
-        Ui.padding(userPill, 12, 5, 14, 5);
+        Ui.padding(userPill, 12, 4, 14, 4);
         userAvatar = new ImageView(this);
-        int avPx = Ui.dp(this, 24);
+        int avPx = Ui.dp(this, 22);
         userAvatar.setVisibility(View.GONE);
-        userPill.addView(userAvatar, Ui.margin(avPx, avPx, 0, 0, Ui.dp(this, 7), 0));
-        userLabel = Ui.text(this, "扫码登录", 13f, Ui.TEXT, true);
+        userPill.addView(userAvatar, Ui.margin(avPx, avPx, 0, 0, Ui.dp(this, 6), 0));
+        userLabel = Ui.text(this, "登录", 12.5f, Ui.TEXT, true);
+        userLabel.setMaxWidth(Ui.dp(this, 96));
+        userLabel.setSingleLine(true);
         userPill.addView(userLabel);
         userPill.setOnFocusChangeListener((v, has) -> styleUserPill(has));
         userPill.setOnClickListener(v -> {
@@ -262,7 +327,11 @@ public final class MainActivity extends Activity implements ShellHost {
         userPill.setOnKeyListener((v, keyCode, event) -> {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-                    Ui.forceFocus(tabViews[tabViews.length - 1]);
+                    if (resumePill != null && resumePill.getVisibility() == View.VISIBLE) {
+                        Ui.forceFocus(resumePill);
+                    } else {
+                        Ui.forceFocus(tabViews[tabViews.length - 1]);
+                    }
                     return true;
                 }
                 if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
@@ -273,11 +342,8 @@ public final class MainActivity extends Activity implements ShellHost {
             return false;
         });
         styleUserPill(false);
-        topBar.addView(userPill, new FrameLayout.LayoutParams(-2, Ui.dp(this, 36), Gravity.RIGHT | Gravity.CENTER_VERTICAL));
-
-        View divider = new View(this);
-        divider.setBackgroundColor(Ui.SEPARATOR);
-        topBar.addView(divider, new FrameLayout.LayoutParams(-1, Math.max(1, Ui.dp(this, 1)), Gravity.BOTTOM));
+        rightGroup.addView(userPill, Ui.lp(-2, Ui.dp(this, 34)));
+        topBar.addView(rightGroup, new FrameLayout.LayoutParams(-2, -2, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
 
         root.addView(topBar, new FrameLayout.LayoutParams(-1, Ui.dp(this, TOP_BAR_H_DP), Gravity.TOP));
 
@@ -295,6 +361,19 @@ public final class MainActivity extends Activity implements ShellHost {
 
         setContentView(root);
         refreshUserPill();
+        refreshResumePill();
+    }
+
+    private void refreshResumePill() {
+        if (resumePill == null) return;
+        PlaybackMemory.Record rec = PlaybackMemory.sessionLast();
+        if (rec == null || (rec.positionMs < 1000L && !rec.finished)) {
+            resumePill.setVisibility(View.GONE);
+            return;
+        }
+        String pos = rec.finished ? "重看" : VideoItem.formatSeconds(Math.max(1L, rec.positionMs / 1000L));
+        resumePill.setText("续播 " + pos);
+        resumePill.setVisibility(View.VISIBLE);
     }
 
     private void styleUserPill(boolean focused) {
@@ -304,7 +383,7 @@ public final class MainActivity extends Activity implements ShellHost {
         } else {
             boolean logged = App.get().api().loggedIn();
             userPill.setBackground(Ui.roundStroke(this, logged ? Ui.SURFACE_2 : Ui.TINT_PRIMARY, 100,
-                    logged ? Ui.SEPARATOR : 0x66FF6699, 1f));
+                    logged ? Ui.SEPARATOR : 0x55FF6699, 1f));
             userLabel.setTextColor(logged ? Ui.TEXT : Ui.ACCENT_TEXT);
         }
     }
@@ -323,7 +402,7 @@ public final class MainActivity extends Activity implements ShellHost {
             userLabel.setText(rec.displayName());
             if (!rec.avatar.isEmpty()) {
                 userAvatar.setVisibility(View.VISIBLE);
-                Images.load(rec.avatar, userAvatar, Ui.dp(this, 24), -1);
+                Images.load(rec.avatar, userAvatar, Ui.dp(this, 22), -1);
             }
         } else {
             userLabel.setText("已登录");
@@ -335,7 +414,7 @@ public final class MainActivity extends Activity implements ShellHost {
                     App.get().accounts().updateActiveProfile(u);
                     userLabel.setText(u.name);
                     userAvatar.setVisibility(View.VISIBLE);
-                    Images.load(u.fixAvatar(), userAvatar, Ui.dp(this, 24), -1);
+                    Images.load(u.fixAvatar(), userAvatar, Ui.dp(this, 22), -1);
                 }
             });
         }
@@ -366,7 +445,8 @@ public final class MainActivity extends Activity implements ShellHost {
         if (page == null) return;
         page.post(() -> {
             View prev = lastContentFocus[idx];
-            if (prev != null && prev.isShown() && isDescendantOf(page, prev) && Ui.forceFocus(prev)) {
+            if (prev != null && prev.isShown() && prev.isFocusable()
+                    && isDescendantOf(page, prev) && Ui.forceFocus(prev)) {
                 return;
             }
             page.focusFirst();
@@ -399,12 +479,14 @@ public final class MainActivity extends Activity implements ShellHost {
             if (focused) {
                 tabViews[i].setBackground(Ui.pill(this, Ui.FOCUS_FILL));
                 tabLabels[i].setTextColor(Ui.ON_FOCUS);
-                tabLabels[i].setTypeface(Typeface.DEFAULT_BOLD);
+                tabLabels[i].getPaint().setFakeBoldText(true);
+                tabLabels[i].invalidate();
                 tabLines[i].setVisibility(View.INVISIBLE);
             } else {
                 tabViews[i].setBackground(null);
                 tabLabels[i].setTextColor(active ? Ui.ACCENT_TEXT : Ui.TEXT_3);
-                tabLabels[i].setTypeface(Typeface.defaultFromStyle(active ? Typeface.BOLD : Typeface.NORMAL));
+                tabLabels[i].getPaint().setFakeBoldText(active);
+                tabLabels[i].invalidate();
                 tabLines[i].setBackground(Ui.round(this, Ui.ACCENT_TEXT, 2));
                 tabLines[i].setVisibility(active ? View.VISIBLE : View.INVISIBLE);
             }
@@ -455,7 +537,6 @@ public final class MainActivity extends Activity implements ShellHost {
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int key = event.getKeyCode();
-        // 从内容区最顶行按 ↑ 兜底回到顶部胶囊导航栏
         if (event.getAction() == KeyEvent.ACTION_DOWN && key == KeyEvent.KEYCODE_DPAD_UP) {
             View cur = activeFocus();
             if (cur != null && isDescendantOf(pageHost, cur)) {
@@ -483,6 +564,9 @@ public final class MainActivity extends Activity implements ShellHost {
     }
 
     private void handleBack() {
+        if (selected == TAB_SEARCH && pages[TAB_SEARCH] instanceof SearchPage) {
+            if (((SearchPage) pages[TAB_SEARCH]).handleBack()) return;
+        }
         View cur = activeFocus();
         if (cur != null && isDescendantOf(pageHost, cur)) {
             focusTopNav();
