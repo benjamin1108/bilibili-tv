@@ -37,6 +37,7 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import tv.bilibili.lite.model.PlayStream;
 import tv.bilibili.lite.model.UserProfile;
 import tv.bilibili.lite.model.VideoItem;
+import tv.bilibili.lite.net.BiliApi;
 import tv.bilibili.lite.net.DanmakuRepository;
 import tv.bilibili.lite.ui.BiliDanmakuView;
 import tv.bilibili.lite.ui.CommentDrawerView;
@@ -51,6 +52,7 @@ import tv.bilibili.lite.util.Diag;
 import tv.bilibili.lite.util.Images;
 import tv.bilibili.lite.util.PlayRoute;
 import tv.bilibili.lite.util.PlaybackMemory;
+import tv.bilibili.lite.util.RecommendMixer;
 import tv.bilibili.lite.util.Store;
 import tv.bilibili.lite.util.Theme;
 import tv.bilibili.lite.util.VideoCache;
@@ -75,8 +77,45 @@ public final class VideoPlayerActivity extends Activity {
     private static final String[] SPEED_LABELS = {"0.5x", "0.75x", "1.0x 正常", "1.25x", "1.5x", "2.0x"};
     private static final long OSD_TIMEOUT_MS = 5500L;
 
+    public static final class FeedContext {
+        public static final int MODE_SINGLE_OR_LIST = 0;
+        public static final int MODE_RECOMMEND = 1;
+        public static final int MODE_REGION = 2;
+        public static final int MODE_POPULAR = 3;
+        public static final int MODE_WEEKLY = 4;
+        public static final int MODE_DYNAMIC = 5;
+        public static final int MODE_SEARCH = 6;
+
+        public final int mode;
+        public final int rid;
+        public int nextPage;
+        public String nextOffset;
+        public final String keyword;
+
+        public FeedContext(int mode, int rid, int nextPage, String nextOffset, String keyword) {
+            this.mode = mode;
+            this.rid = rid;
+            this.nextPage = Math.max(1, nextPage);
+            this.nextOffset = nextOffset == null ? "" : nextOffset;
+            this.keyword = keyword == null ? "" : keyword;
+        }
+
+        public boolean isContinuousFeed() {
+            return mode != MODE_SINGLE_OR_LIST;
+        }
+
+        public static FeedContext singleOrList() { return new FeedContext(MODE_SINGLE_OR_LIST, 0, 1, "", ""); }
+        public static FeedContext recommend() { return new FeedContext(MODE_RECOMMEND, 0, 1, "", ""); }
+        public static FeedContext region(int rid, int nextPage) { return new FeedContext(MODE_REGION, rid, nextPage, "", ""); }
+        public static FeedContext popular(int nextPage) { return new FeedContext(MODE_POPULAR, 0, nextPage, "", ""); }
+        public static FeedContext weekly(int nextPage) { return new FeedContext(MODE_WEEKLY, 0, nextPage, "", ""); }
+        public static FeedContext dynamic(String nextOffset) { return new FeedContext(MODE_DYNAMIC, 0, 1, nextOffset, ""); }
+        public static FeedContext search(String keyword, int nextPage) { return new FeedContext(MODE_SEARCH, 0, nextPage, "", keyword); }
+    }
+
     private static List<VideoItem> handoffPlaylist;
     private static int handoffIndex;
+    private static FeedContext handoffFeedContext;
 
     private FrameLayout root;
     private FrameLayout surfaceContainer;
@@ -135,7 +174,10 @@ public final class VideoPlayerActivity extends Activity {
     private int candidateIdx = 0;
     private DanmakuRepository.Timeline activeTimeline;
     private final List<VideoItem> relatedList = new ArrayList<>();
+    private FeedContext feedContext = FeedContext.singleOrList();
     private boolean fetchingMoreFeed;
+    private boolean interestRecordedForCurrent;
+    private int singleModeRelatedAppended;
 
     private final AtomicLong transferredBytes = new AtomicLong();
     private long lastWatchdogBytes;
@@ -191,13 +233,18 @@ public final class VideoPlayerActivity extends Activity {
 
     public static void openSingle(Context c, VideoItem item) {
         if (item == null) return;
-        openPlaylist(c, Collections.singletonList(item), 0);
+        openFeed(c, Collections.singletonList(item), 0, FeedContext.singleOrList());
     }
 
     public static void openPlaylist(Context c, List<VideoItem> list, int startIndex) {
+        openFeed(c, list, startIndex, FeedContext.singleOrList());
+    }
+
+    public static void openFeed(Context c, List<VideoItem> list, int startIndex, FeedContext ctx) {
         if (list == null || list.isEmpty()) return;
         handoffPlaylist = new ArrayList<>(list);
         handoffIndex = Math.max(0, Math.min(list.size() - 1, startIndex));
+        handoffFeedContext = ctx != null ? ctx : FeedContext.singleOrList();
         c.startActivity(new Intent(c, VideoPlayerActivity.class));
     }
 
@@ -210,7 +257,9 @@ public final class VideoPlayerActivity extends Activity {
         if (handoffPlaylist != null && !handoffPlaylist.isEmpty()) {
             playlist.addAll(handoffPlaylist);
             playlistIndex = handoffIndex;
+            feedContext = handoffFeedContext != null ? handoffFeedContext : FeedContext.singleOrList();
             handoffPlaylist = null;
+            handoffFeedContext = null;
         }
         if (playlist.isEmpty()) {
             finish();
@@ -778,7 +827,13 @@ public final class VideoPlayerActivity extends Activity {
         pendingScrubTargetMs = -1L;
         pendingResumeSeekMs = 0L;
         resumeToastShown = false;
+        interestRecordedForCurrent = false;
         relatedList.clear();
+
+        // 距离队列末尾不足 5 条时，后台提前静默续接当前频道/破圈混合推荐流，保证按 ↓ 永远秒切不断流！
+        if (playlist.size() - playlistIndex <= 5) {
+            prefetchFeedStreamTailAsync();
+        }
 
         // 恢复该视频上次观看的分P与 CID 记忆
         PlaybackMemory.Record remembered = PlaybackMemory.findVideo(currentVideo);
@@ -903,12 +958,12 @@ public final class VideoPlayerActivity extends Activity {
                 startVideoAt(playlistIndex + 1);
                 return;
             }
-            // 已到当前列表末尾：自动无缝接续合集或相关推荐，永不卡死
-            if (appendContinuationToPlaylist()) {
+            // 已到当前列表末尾：仅在单视频/合集模式下续接合集或最多 2 条相关；信息流模式直接续拉鲜活推荐/热门流，绝不陷入同类死循环！
+            if (!feedContext.isContinuousFeed() && appendContinuationToPlaylist()) {
                 startVideoAt(playlistIndex + 1);
                 return;
             }
-            fetchMoreRecommendAndAdvance(manual);
+            fetchMoreFeedAndAdvance(manual);
         } else {
             if (currentVideo != null && currentVideo.pages.size() > 1 && activePartIndex > 0) {
                 switchPartCid(activePartIndex - 1);
@@ -927,7 +982,7 @@ public final class VideoPlayerActivity extends Activity {
     private boolean appendContinuationToPlaylist() {
         Set<String> existing = new HashSet<>();
         for (VideoItem v : playlist) {
-            if (!v.canonicalId().isEmpty()) existing.add(v.canonicalId());
+            if (v != null) v.registerKeys(existing);
         }
         int before = playlist.size();
         if (currentVideo != null && !currentVideo.ugcEpisodes.isEmpty()) {
@@ -941,45 +996,115 @@ public final class VideoPlayerActivity extends Activity {
             int start = curEp >= 0 ? curEp + 1 : 0;
             for (int i = start; i < currentVideo.ugcEpisodes.size(); i++) {
                 VideoItem ep = currentVideo.ugcEpisodes.get(i);
-                if (existing.add(ep.canonicalId())) playlist.add(ep);
+                if (ep != null && !ep.canonicalId().isEmpty() && !ep.matchesAnyKey(existing)) {
+                    ep.registerKeys(existing);
+                    playlist.add(ep);
+                }
             }
         }
-        if (playlist.size() == before && !relatedList.isEmpty()) {
+        // 单视频进入时最多仅衔接 2 条相关推荐，随后立即转入破圈混合推荐引擎，避免无限循环同一细分主题
+        if (playlist.size() == before && !relatedList.isEmpty() && singleModeRelatedAppended < 2) {
             for (VideoItem rel : relatedList) {
-                if (!rel.canonicalId().isEmpty() && existing.add(rel.canonicalId())) {
+                if (rel != null && !rel.canonicalId().isEmpty() && !rel.matchesAnyKey(existing)) {
+                    rel.registerKeys(existing);
                     playlist.add(rel);
-                    if (playlist.size() - before >= 10) break;
+                    singleModeRelatedAppended++;
+                    if (playlist.size() - before >= 2 || singleModeRelatedAppended >= 2) break;
                 }
             }
         }
         return playlist.size() > before;
     }
 
-    private void fetchMoreRecommendAndAdvance(final boolean manual) {
-        if (fetchingMoreFeed) return;
+    private void prefetchFeedStreamTailAsync() {
+        if (fetchingMoreFeed || !feedContext.isContinuousFeed()) return;
         fetchingMoreFeed = true;
-        if (manual) Ui.notice(root, "正在为您续接下一批推荐视频…");
-        final int freshIdx = App.get().store().nextFreshIdx();
-        final Set<String> seen = App.get().store().seenFeedIds();
-        Async.run(() -> App.get().api().recommendFeed(freshIdx, seen), (more, err) -> {
+        Async.run(this::pullNextBatchFromContextBlocking, (more, err) -> {
             fetchingMoreFeed = false;
-            if (isFinishing() || more == null || more.isEmpty()) {
-                if (manual) Ui.notice(root, "暂无更多可连播视频");
-                return;
-            }
-            Set<String> existing = new HashSet<>();
-            for (VideoItem v : playlist) existing.add(v.canonicalId());
-            int added = 0;
-            for (VideoItem v : more) {
-                if (!v.canonicalId().isEmpty() && existing.add(v.canonicalId())) {
-                    playlist.add(v);
-                    added++;
-                }
-            }
-            if (added > 0 && playlistIndex + 1 < playlist.size()) {
-                startVideoAt(playlistIndex + 1);
+            if (isFinishing() || more == null || more.isEmpty()) return;
+            int added = appendUniqueToPlaylist(more);
+            if (added > 0) {
+                updateQueueBtnLabel();
+                prefetchNextVideoInQueue();
             }
         });
+    }
+
+    private void fetchMoreFeedAndAdvance(final boolean manual) {
+        if (fetchingMoreFeed) {
+            if (manual) Ui.notice(root, "正在为您加载下一批新鲜视频…");
+            return;
+        }
+        fetchingMoreFeed = true;
+        if (manual) Ui.notice(root, "正在为您续接下一批多元推荐流…");
+        Async.run(this::pullNextBatchFromContextBlocking, (more, err) -> {
+            fetchingMoreFeed = false;
+            if (isFinishing()) return;
+            int added = (more != null && !more.isEmpty()) ? appendUniqueToPlaylist(more) : 0;
+            if (added > 0 && playlistIndex + 1 < playlist.size()) {
+                updateQueueBtnLabel();
+                startVideoAt(playlistIndex + 1);
+            } else if (manual) {
+                Ui.notice(root, "暂无更多可连播视频");
+            }
+        });
+    }
+
+    private List<VideoItem> pullNextBatchFromContextBlocking() throws Exception {
+        BiliApi api = App.get().api();
+        switch (feedContext.mode) {
+            case FeedContext.MODE_RECOMMEND:
+                return RecommendMixer.shared().fetchNextBatch();
+            case FeedContext.MODE_POPULAR: {
+                List<VideoItem> pop = api.popularFeed(feedContext.nextPage++);
+                if (pop != null && !pop.isEmpty()) return pop;
+                return RecommendMixer.shared().fetchNextBatch();
+            }
+            case FeedContext.MODE_WEEKLY: {
+                List<VideoItem> wk = api.weeklyMustWatch(feedContext.nextPage++);
+                if (wk != null && !wk.isEmpty()) return wk;
+                return RecommendMixer.shared().fetchNextBatch();
+            }
+            case FeedContext.MODE_REGION: {
+                List<VideoItem> reg = api.regionFeed(feedContext.rid, feedContext.nextPage++);
+                if (reg != null && !reg.isEmpty()) return reg;
+                return RecommendMixer.shared().fetchNextBatch();
+            }
+            case FeedContext.MODE_DYNAMIC: {
+                if (feedContext.nextOffset != null && !feedContext.nextOffset.isEmpty()) {
+                    BiliApi.DynamicFeedPage dp = api.dynamicVideoFeedPage(feedContext.nextOffset);
+                    feedContext.nextOffset = dp.hasMore ? dp.nextOffset : "";
+                    if (!dp.items.isEmpty()) return dp.items;
+                }
+                return RecommendMixer.shared().fetchNextBatch();
+            }
+            case FeedContext.MODE_SEARCH: {
+                if (feedContext.keyword != null && !feedContext.keyword.isEmpty()) {
+                    List<VideoItem> srch = api.searchVideos(feedContext.keyword, feedContext.nextPage++);
+                    if (srch != null && !srch.isEmpty()) return srch;
+                }
+                return RecommendMixer.shared().fetchNextBatch();
+            }
+            default:
+                return RecommendMixer.shared().fetchNextBatch();
+        }
+    }
+
+    private int appendUniqueToPlaylist(List<VideoItem> incoming) {
+        if (incoming == null || incoming.isEmpty()) return 0;
+        Set<String> existing = new HashSet<>();
+        for (VideoItem v : playlist) {
+            if (v != null) v.registerKeys(existing);
+        }
+        int added = 0;
+        for (VideoItem v : incoming) {
+            if (v != null && !v.canonicalId().isEmpty() && !v.matchesAnyKey(existing)) {
+                v.registerKeys(existing);
+                playlist.add(v);
+                added++;
+            }
+        }
+        return added;
     }
 
     private void loadStreamAndDanmaku(final int gen, final VideoItem video, final long cid) {
@@ -1079,7 +1204,7 @@ public final class VideoPlayerActivity extends Activity {
             if (isFinishing() || gen != playGeneration || rel == null) return;
             relatedList.clear();
             relatedList.addAll(rel);
-            if (playlist.size() <= 1 && !relatedList.isEmpty()) {
+            if (!feedContext.isContinuousFeed() && playlist.size() <= 1 && !relatedList.isEmpty()) {
                 appendContinuationToPlaylist();
                 prefetchNextVideoInQueue();
             }
@@ -1099,8 +1224,14 @@ public final class VideoPlayerActivity extends Activity {
         topTitleText.setText(fullTitle);
         briefTitleText.setText(fullTitle);
 
-        String queuePos = playlist.size() > 1 ? ("[" + (playlistIndex + 1) + "/" + playlist.size() + "]  ") : "";
-        String meta = queuePos
+        String sourceTag = (currentVideo.badge != null && (currentVideo.badge.startsWith("破圈")
+                || "全站热门".equals(currentVideo.badge) || "每周必看".equals(currentVideo.badge)
+                || "口碑必刷".equals(currentVideo.badge)))
+                ? ("【" + currentVideo.badge + "】 ") : "";
+        String queuePos = playlist.size() > 1
+                ? ("[" + (playlistIndex + 1) + "/" + playlist.size() + (feedContext.isContinuousFeed() ? "+" : "") + "]  ")
+                : "";
+        String meta = sourceTag + queuePos
                 + (currentVideo.authorName.isEmpty() ? "" : ("UP " + currentVideo.authorName))
                 + (currentVideo.viewCount > 0 ? (" · " + VideoItem.formatCount(currentVideo.viewCount) + "播放") : "")
                 + "   |   ↑↓ 切视频 · ←→ 快进退 · OK 暂停/菜单";
@@ -1179,6 +1310,12 @@ public final class VideoPlayerActivity extends Activity {
         } else {
             stallTicks = 0;
             lastWatchdogBytes = transferredBytes.get();
+        }
+
+        // 用户真实停留观看满 10 秒才计入个人兴趣分区画像，秒划跳过的视频不污染兴趣模型
+        if (!interestRecordedForCurrent && pos >= 10_000L && player.getPlaybackState() == Player.STATE_READY) {
+            interestRecordedForCurrent = true;
+            RecommendMixer.recordUserWatched(currentVideo);
         }
 
         // 每 2 秒高频写入内存级 PlaybackMemory（0 开销，确保单次冷启动内随时秒退都有精确记忆）
@@ -1343,6 +1480,7 @@ public final class VideoPlayerActivity extends Activity {
         String[] opts = {
                 "播放倍速\t" + normalSpeed + "x",
                 "弹幕显示与屏蔽设置\t" + BiliDanmakuView.AREA_LABELS[s.danmakuArea()] + " · " + BiliDanmakuView.SIZE_LABELS[s.danmakuSize()],
+                "推荐流破圈探索比例\t" + s.exploreShortLabel(),
                 "进入 UP 主空间\t" + upName,
                 "切换备用 CDN 线路\t" + lineInfo,
                 "播完自动连播下一条\t" + (s.autoNext() ? "开启" : "关闭"),
@@ -1357,20 +1495,29 @@ public final class VideoPlayerActivity extends Activity {
                     openDanmakuSettingsDialog();
                     break;
                 case 2:
+                    TvDialog.choose(this, "推荐流破圈探索比例",
+                            "在个人兴趣推荐流中无重复穿插全站热门与平时少看分区的优质内容",
+                            Store.EXPLORE_OPTION_LINES, s.exploreRatioIndex(), moreBtn, idx -> {
+                                s.setExploreRatioIndex(idx);
+                                RecommendMixer.shared().onRatioChanged();
+                                Ui.notice(root, "推荐策略已更新为：" + s.exploreShortLabel() + "（下一批续流即刻生效）");
+                            });
+                    break;
+                case 3:
                     if (currentVideo.authorMid > 0) {
                         UpSpaceActivity.open(this, currentVideo.authorMid, currentVideo.authorName, currentVideo.authorAvatar);
                     } else {
                         Ui.notice(root, "当前内容无独立 UP 主空间");
                     }
                     break;
-                case 3:
+                case 4:
                     openCandidateLineDialog();
                     break;
-                case 4:
+                case 5:
                     s.setAutoNext(!s.autoNext());
                     Ui.notice(root, "自动连播已" + (s.autoNext() ? "开启" : "关闭"));
                     break;
-                case 5:
+                case 6:
                     String url = currentVideo.isPgc && currentVideo.epId > 0
                             ? ("https://www.bilibili.com/bangumi/play/ep" + currentVideo.epId)
                             : ("https://www.bilibili.com/video/" + (currentVideo.bvid.isEmpty() ? ("av" + currentVideo.aid) : currentVideo.bvid));

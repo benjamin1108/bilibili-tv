@@ -11,13 +11,16 @@ import android.widget.TextView;
 import tv.bilibili.lite.App;
 import tv.bilibili.lite.VideoPlayerActivity;
 import tv.bilibili.lite.model.VideoItem;
+import tv.bilibili.lite.net.BiliApi;
 import tv.bilibili.lite.ui.IconView;
 import tv.bilibili.lite.ui.Ui;
 import tv.bilibili.lite.ui.widget.CardGrid;
 import tv.bilibili.lite.util.Async;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 「动态」固定视口舞台：
@@ -35,6 +38,8 @@ public final class DynamicPage extends ShellPage {
 
     private TextView activePromptBtn;
     private final List<VideoItem> videos = new ArrayList<>();
+    private String nextOffset = "";
+    private boolean hasMore = false;
     private boolean loading;
     private int boundSession = -1;
 
@@ -65,7 +70,7 @@ public final class DynamicPage extends ShellPage {
         refreshBtn.setMinHeight(Ui.dp(c, 36));
         refreshBtn.setTextSize(13f);
         Ui.padding(refreshBtn, 14, 0, 15, 0);
-        refreshBtn.setOnClickListener(v -> load());
+        refreshBtn.setOnClickListener(v -> load(true));
         refreshBtn.setOnKeyListener((v, keyCode, event) -> {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
@@ -94,14 +99,22 @@ public final class DynamicPage extends ShellPage {
 
         grid.setOnPick((card, index) -> {
             if (index >= 0 && index < videos.size()) {
-                VideoPlayerActivity.openPlaylist(getContext(), videos, index);
+                VideoPlayerActivity.openFeed(getContext(), videos, index,
+                        VideoPlayerActivity.FeedContext.dynamic(hasMore ? nextOffset : ""));
+            }
+        });
+        grid.setOnNearEnd(() -> {
+            if (!loading && hasMore && nextOffset != null && !nextOffset.isEmpty()) {
+                load(false);
             }
         });
         grid.setOnExitTop(() -> {
             if (host != null) host.focusTopNav();
         });
         grid.setOnViewportChange((curPage, totalPages, totalItems) -> {
-            if (!loading && totalItems > 0) pageInfoText.setText(curPage + " / " + totalPages + " 页");
+            if (!loading && totalItems > 0) {
+                pageInfoText.setText(curPage + " / " + totalPages + (hasMore ? "+" : "") + " 页");
+            }
         });
         centerStage.addView(grid, new FrameLayout.LayoutParams(-1, -1));
     }
@@ -144,7 +157,7 @@ public final class DynamicPage extends ShellPage {
         int s = App.get().api().sessionVersion();
         if (s != boundSession || videos.isEmpty()) {
             boundSession = s;
-            load();
+            load(true);
         } else {
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
@@ -154,35 +167,69 @@ public final class DynamicPage extends ShellPage {
 
     @Override
     public void refresh() {
-        if (App.get().api().loggedIn()) load();
+        if (App.get().api().loggedIn()) load(true);
     }
 
-    private void load() {
+    private void load(final boolean reset) {
         if (loading || !App.get().api().loggedIn()) return;
         loading = true;
-        emptyHost.setVisibility(GONE);
+        if (reset) {
+            nextOffset = "";
+            hasMore = false;
+            emptyHost.setVisibility(GONE);
+            pageInfoText.setText("同步中…");
+        }
         spinner.setVisibility(VISIBLE);
-        pageInfoText.setText("同步中…");
-        Async.run(() -> App.get().api().dynamicVideoFeed(""), (list, err) -> {
+        final String reqOffset = reset ? "" : nextOffset;
+        Async.run(() -> App.get().api().dynamicVideoFeedPage(reqOffset), (BiliApi.DynamicFeedPage dp, Exception err) -> {
             loading = false;
             spinner.setVisibility(GONE);
+            List<VideoItem> list = dp == null ? null : dp.items;
             if (list == null || list.isEmpty()) {
-                videos.clear();
-                grid.clear();
-                pageInfoText.setText("");
-                showCenteredPrompt(IconView.DYNAMIC,
-                        err != null ? "动态拉取失败" : "近期暂无视频动态",
-                        err != null ? "请检查网络连接后重试" : "您关注的 UP 主近期还没有发布新视频投稿",
-                        "重新加载", IconView.REFRESH, this::load);
+                if (reset) {
+                    videos.clear();
+                    grid.clear();
+                    pageInfoText.setText("");
+                    showCenteredPrompt(IconView.DYNAMIC,
+                            err != null ? "动态拉取失败" : "近期暂无视频动态",
+                            err != null ? "请检查网络连接后重试" : "您关注的 UP 主近期还没有发布新视频投稿",
+                            "重新加载", IconView.REFRESH, () -> load(true));
+                } else {
+                    hasMore = false;
+                }
                 return;
             }
+            nextOffset = dp.nextOffset;
+            hasMore = dp.hasMore && nextOffset != null && !nextOffset.isEmpty();
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
-            videos.clear();
-            videos.addAll(list);
-            List<CardGrid.Card> cards = new ArrayList<>(list.size());
-            for (VideoItem v : list) cards.add(CardGrid.Card.fromVideo(v));
-            grid.setData(cards);
+            if (reset) {
+                videos.clear();
+                Set<String> dedup = new HashSet<>();
+                List<CardGrid.Card> cards = new ArrayList<>(list.size());
+                for (VideoItem v : list) {
+                    if (v != null && !v.canonicalId().isEmpty() && !v.matchesAnyKey(dedup)) {
+                        v.registerKeys(dedup);
+                        videos.add(v);
+                        cards.add(CardGrid.Card.fromVideo(v));
+                    }
+                }
+                grid.setData(cards);
+            } else {
+                Set<String> existing = new HashSet<>();
+                for (VideoItem v : videos) if (v != null) v.registerKeys(existing);
+                List<CardGrid.Card> cards = new ArrayList<>(list.size());
+                for (VideoItem v : list) {
+                    if (v != null && !v.canonicalId().isEmpty() && !v.matchesAnyKey(existing)) {
+                        v.registerKeys(existing);
+                        videos.add(v);
+                        cards.add(CardGrid.Card.fromVideo(v));
+                    }
+                }
+                if (!cards.isEmpty()) {
+                    grid.append(cards);
+                }
+            }
         });
     }
 

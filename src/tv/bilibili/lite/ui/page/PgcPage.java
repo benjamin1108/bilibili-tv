@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -21,7 +22,9 @@ import tv.bilibili.lite.ui.widget.CardGrid;
 import tv.bilibili.lite.util.Async;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 「番剧影视」固定视口海报舞台（6×2 竖版海报自适应双行呈现 + 焦点悬停 120ms 自动切分类 + 加载清场）。
@@ -49,7 +52,9 @@ public final class PgcPage extends ShellPage {
 
     private final List<PgcSeason> seasons = new ArrayList<>();
     private final SparseArray<List<PgcSeason>> typeCache = new SparseArray<>();
+    private final SparseIntArray typeNextPage = new SparseIntArray();
     private int nextPage = 1;
+    private boolean hasMore = true;
     private boolean loading;
     private boolean initialized;
     private int reqVersion;
@@ -146,11 +151,13 @@ public final class PgcPage extends ShellPage {
             }
         });
         grid.setOnNearEnd(() -> {
-            if (!loading && nextPage <= 6) load(false);
+            if (!loading && hasMore) load(false);
         });
         grid.setOnExitTop(() -> Ui.forceFocus(typeBtns[typeIdx]));
         grid.setOnViewportChange((curPage, totalPages, totalItems) -> {
-            if (!loading && totalItems > 0) pageInfoText.setText(TYPES[typeIdx] + " · " + curPage + "/" + totalPages + " 页");
+            if (!loading && totalItems > 0) {
+                pageInfoText.setText(TYPES[typeIdx] + " · " + curPage + "/" + totalPages + (hasMore ? "+" : "") + " 页");
+            }
         });
         stageFrame.addView(grid, new FrameLayout.LayoutParams(-1, -1));
     }
@@ -162,6 +169,8 @@ public final class PgcPage extends ShellPage {
         if (cached != null && !cached.isEmpty()) {
             reqVersion++;
             loading = false;
+            hasMore = true;
+            nextPage = Math.max(2, typeNextPage.get(idx, 2));
             spinner.setVisibility(GONE);
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
@@ -225,6 +234,7 @@ public final class PgcPage extends ShellPage {
         final int targetType = typeIdx;
         if (reset) {
             nextPage = 1;
+            hasMore = true;
             seasons.clear();
             grid.clear();
             emptyHost.setVisibility(GONE);
@@ -240,23 +250,34 @@ public final class PgcPage extends ShellPage {
             loading = false;
             spinner.setVisibility(GONE);
             if (list == null || list.isEmpty()) {
+                hasMore = false;
                 if (reset && seasons.isEmpty()) {
                     pageInfoText.setText("");
                     showErrorState();
                 }
                 return;
             }
-            nextPage++;
+            nextPage = page + 1;
+            typeNextPage.put(targetType, nextPage);
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
+            if (reset) seasons.clear();
+            Set<Long> seen = new HashSet<>();
+            for (PgcSeason es : seasons) seen.add(es.seasonId);
             List<CardGrid.Card> cards = new ArrayList<>(list.size());
-            for (PgcSeason s : list) cards.add(CardGrid.Card.fromPgc(s));
+            for (PgcSeason s : list) {
+                if (s != null && s.seasonId > 0 && seen.add(s.seasonId)) {
+                    seasons.add(s);
+                    cards.add(CardGrid.Card.fromPgc(s));
+                }
+            }
+            if (cards.isEmpty()) {
+                hasMore = false;
+                return;
+            }
             if (reset) {
-                seasons.clear();
-                seasons.addAll(list);
                 grid.setData(cards);
             } else {
-                seasons.addAll(list);
                 grid.append(cards);
             }
             typeCache.put(targetType, new ArrayList<>(seasons));

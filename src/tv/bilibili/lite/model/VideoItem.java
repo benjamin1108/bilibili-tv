@@ -48,6 +48,8 @@ public final class VideoItem {
 
     public String rcmdReason = "";
     public String badge = "";
+    public int tid;
+    public String tname = "";
     public long progressSec;
     public long viewedAt;
     public int lastPartIndex;
@@ -63,6 +65,32 @@ public final class VideoItem {
         if (aid > 0) return "av" + aid;
         if (seasonId > 0) return "ss" + seasonId;
         return "";
+    }
+
+    /** 多维去重匹配（同时检查 bvid、aid 与 UP主+标准化标题指纹，彻底杜绝跨接口混入重复视频）。 */
+    public boolean matchesAnyKey(java.util.Set<String> keys) {
+        if (keys == null || keys.isEmpty()) return false;
+        if (bvid != null && !bvid.isEmpty() && keys.contains(bvid)) return true;
+        if (aid > 0 && keys.contains("av" + aid)) return true;
+        if (isPgc && epId > 0 && keys.contains("ep" + epId)) return true;
+        String fp = titleFingerprint();
+        return !fp.isEmpty() && keys.contains(fp);
+    }
+
+    public void registerKeys(java.util.Set<String> keys) {
+        if (keys == null) return;
+        if (bvid != null && !bvid.isEmpty()) keys.add(bvid);
+        if (aid > 0) keys.add("av" + aid);
+        if (isPgc && epId > 0) keys.add("ep" + epId);
+        String fp = titleFingerprint();
+        if (!fp.isEmpty()) keys.add(fp);
+    }
+
+    private String titleFingerprint() {
+        if (title == null || title.isEmpty()) return "";
+        String norm = title.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", "");
+        if (norm.length() < 4) return "";
+        return "fp:" + authorMid + ":" + norm;
     }
 
     public String fixCover() {
@@ -160,6 +188,8 @@ public final class VideoItem {
             o.put("viewedAt", viewedAt);
             o.put("lastPartIndex", lastPartIndex);
             o.put("partCount", Math.max(partCount, pages.size()));
+            if (tid > 0) o.put("tid", tid);
+            if (tname != null && !tname.isEmpty()) o.put("tname", tname);
         } catch (Exception ignored) {}
         return o;
     }
@@ -185,6 +215,8 @@ public final class VideoItem {
         v.viewedAt = o.optLong("viewedAt", 0);
         v.lastPartIndex = o.optInt("lastPartIndex", 0);
         v.partCount = o.optInt("partCount", 0);
+        v.tid = o.optInt("tid", 0);
+        v.tname = o.optString("tname", "");
         return v.canonicalId().isEmpty() ? null : v;
     }
 

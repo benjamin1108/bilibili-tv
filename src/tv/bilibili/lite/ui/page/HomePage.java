@@ -5,6 +5,7 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -21,8 +22,11 @@ import tv.bilibili.lite.ui.Ui;
 import tv.bilibili.lite.ui.widget.CardGrid;
 import tv.bilibili.lite.ui.widget.TvDialog;
 import tv.bilibili.lite.util.Async;
+import tv.bilibili.lite.util.RecommendMixer;
+import tv.bilibili.lite.util.Store;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -44,6 +48,7 @@ public final class HomePage extends ShellPage {
 
     private final TextView[] primaryBtns = new TextView[PRIMARY_COUNT];
     private final TextView moreCatBtn;
+    private final TextView exploreRatioBtn;
     private final TextView refreshBtn;
     private final ProgressBar spinner;
     private final TextView pageInfoText;
@@ -64,11 +69,13 @@ public final class HomePage extends ShellPage {
 
     private final List<VideoItem> videos = new ArrayList<>();
     private final SparseArray<List<VideoItem>> categoryCache = new SparseArray<>();
+    private final SparseIntArray categoryNextPage = new SparseIntArray();
     private int nextPage = 1;
     private boolean loading;
     private boolean initialized;
     private int reqVersion;
     private int boundSession = -1;
+    private int boundRatioIdx = -1;
 
     public HomePage(Context c, ShellHost host) {
         super(c, host);
@@ -129,6 +136,14 @@ public final class HomePage extends ShellPage {
         pageInfoText = Ui.text(c, "", 12f, Ui.TEXT_3, true);
         subBar.addView(pageInfoText, Ui.margin(-2, -2, 0, 0, Ui.dp(c, 10), 0));
 
+        exploreRatioBtn = Ui.action(c, App.get().store().exploreShortLabel(), IconView.HOT, false);
+        exploreRatioBtn.setMinHeight(Ui.dp(c, 36));
+        Ui.padding(exploreRatioBtn, 13, 0, 14, 0);
+        exploreRatioBtn.setTextSize(12.5f);
+        exploreRatioBtn.setOnClickListener(v -> openExploreRatioDialog());
+        exploreRatioBtn.setOnKeyListener(this::subBarKey);
+        subBar.addView(exploreRatioBtn, Ui.margin(-2, Ui.dp(c, 36), 0, 0, Ui.dp(c, 8), 0));
+
         refreshBtn = Ui.action(c, "换一换", IconView.REFRESH, false);
         refreshBtn.setMinHeight(Ui.dp(c, 36));
         Ui.padding(refreshBtn, 14, 0, 15, 0);
@@ -150,7 +165,15 @@ public final class HomePage extends ShellPage {
 
         grid.setOnPick((card, index) -> {
             if (index >= 0 && index < videos.size()) {
-                VideoPlayerActivity.openPlaylist(getContext(), videos, index);
+                int rid = CAT_RIDS[catIndex];
+                if (rid > 0) {
+                    App.get().store().recordRegionInterest(rid, 1);
+                    VideoPlayerActivity.openFeed(getContext(), videos, index,
+                            VideoPlayerActivity.FeedContext.region(rid, nextPage));
+                } else {
+                    VideoPlayerActivity.openFeed(getContext(), videos, index,
+                            VideoPlayerActivity.FeedContext.recommend());
+                }
             }
         });
         grid.setOnNearEnd(() -> {
@@ -162,7 +185,7 @@ public final class HomePage extends ShellPage {
         });
         grid.setOnViewportChange((curPage, totalPages, totalItems) -> {
             if (!loading && totalItems > 0) {
-                pageInfoText.setText(CAT_NAMES[catIndex] + " · " + curPage + "/" + totalPages + " 页");
+                pageInfoText.setText(CAT_NAMES[catIndex] + " · " + curPage + "/" + totalPages + "+ 页");
             }
         });
         stageFrame.addView(grid, new FrameLayout.LayoutParams(-1, -1));
@@ -218,6 +241,30 @@ public final class HomePage extends ShellPage {
                 pick -> selectCategory(PRIMARY_COUNT + pick, false));
     }
 
+    private void openExploreRatioDialog() {
+        Context c = getContext();
+        Activity act = (c instanceof Activity) ? (Activity) c : App.get().currentActivity();
+        if (act == null) return;
+        Store s = App.get().store();
+        TvDialog.choose(act, "推荐流破圈探索比例",
+                "在您的个人兴趣流基础上，严格零重复穿插「全站热门/必看」与「平时不怎么看的跨领域高赞内容」",
+                Store.EXPLORE_OPTION_LINES, s.exploreRatioIndex(), exploreRatioBtn, pick -> {
+                    if (pick != s.exploreRatioIndex()) {
+                        s.setExploreRatioIndex(pick);
+                        boundRatioIdx = pick;
+                        exploreRatioBtn.setText(s.exploreShortLabel());
+                        RecommendMixer.shared().onRatioChanged();
+                        categoryCache.remove(0);
+                        if (catIndex == 0) {
+                            loadData(true);
+                        }
+                        if (host != null) {
+                            host.notice("已应用推荐比例：" + s.exploreShortLabel());
+                        }
+                    }
+                });
+    }
+
     private void selectCategory(int idx, boolean forceReload) {
         if (idx < 0 || idx >= CAT_NAMES.length) return;
         catIndex = idx;
@@ -227,6 +274,7 @@ public final class HomePage extends ShellPage {
         if (cached != null && !cached.isEmpty()) {
             reqVersion++;
             loading = false;
+            nextPage = Math.max(2, categoryNextPage.get(idx, 2));
             spinner.setVisibility(GONE);
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
@@ -247,6 +295,8 @@ public final class HomePage extends ShellPage {
         boolean inExtra = catIndex >= PRIMARY_COUNT;
         moreCatBtn.setText(inExtra ? (CAT_NAMES[catIndex] + " ▾") : "更多分区 ▾");
         Ui.setSelectedState(moreCatBtn, inExtra);
+        exploreRatioBtn.setVisibility(catIndex == 0 ? VISIBLE : GONE);
+        exploreRatioBtn.setText(App.get().store().exploreShortLabel());
     }
 
     private void showErrorState(String msg) {
@@ -272,13 +322,43 @@ public final class HomePage extends ShellPage {
 
     @Override
     public void onShow() {
+        Store s = App.get().store();
+        exploreRatioBtn.setText(s.exploreShortLabel());
         int curSession = App.get().api().sessionVersion();
+        int curRatio = s.exploreRatioIndex();
         if (!initialized || curSession != boundSession) {
             initialized = true;
             boundSession = curSession;
+            boundRatioIdx = curRatio;
             categoryCache.clear();
+            categoryNextPage.clear();
+            loadData(true);
+        } else if (catIndex == 0 && curRatio != boundRatioIdx) {
+            boundRatioIdx = curRatio;
+            categoryCache.remove(0);
             loadData(true);
         } else {
+            boundRatioIdx = curRatio;
+            // 若用户在全屏播放页通过 ↓ 键连续刷了更多推荐视频，返回首页时自动无缝同步进卡片流！
+            if (catIndex == 0) {
+                List<VideoItem> liveSnap = RecommendMixer.shared().snapshotStream();
+                if (liveSnap.size() > videos.size()) {
+                    Set<String> existing = new HashSet<>();
+                    for (VideoItem v : videos) v.registerKeys(existing);
+                    List<CardGrid.Card> extraCards = new ArrayList<>();
+                    for (VideoItem v : liveSnap) {
+                        if (v != null && !v.matchesAnyKey(existing)) {
+                            v.registerKeys(existing);
+                            videos.add(v);
+                            extraCards.add(CardGrid.Card.fromVideo(v));
+                        }
+                    }
+                    if (!extraCards.isEmpty()) {
+                        grid.append(extraCards);
+                        categoryCache.put(0, new ArrayList<>(videos));
+                    }
+                }
+            }
             grid.refreshProgress();
         }
     }
@@ -292,7 +372,10 @@ public final class HomePage extends ShellPage {
     @Override
     public void refresh() {
         categoryCache.remove(catIndex);
-        if (catIndex > 0) nextPage++;
+        if (catIndex > 0) {
+            nextPage = Math.max(1, categoryNextPage.get(catIndex, 1) + 1);
+            if (nextPage > 10) nextPage = 1;
+        }
         loadData(true);
     }
 
@@ -303,7 +386,7 @@ public final class HomePage extends ShellPage {
         final int targetCat = catIndex;
         if (reset) {
             if (targetCat == 0) nextPage = 1;
-            else if (nextPage > 5 || nextPage < 1) nextPage = 1;
+            else if (nextPage < 1) nextPage = 1;
             videos.clear();
             grid.clear();
             emptyHost.setVisibility(GONE);
@@ -314,11 +397,13 @@ public final class HomePage extends ShellPage {
 
         final int rid = CAT_RIDS[targetCat];
         final int page = nextPage;
-        final Set<String> seen = App.get().store().seenFeedIds();
-        final int freshIdx = App.get().store().nextFreshIdx();
 
         Async.run(() -> {
-            if (rid == 0) return App.get().api().recommendFeed(freshIdx, seen);
+            if (rid == 0) {
+                return reset
+                        ? RecommendMixer.shared().resetAndFetchBatch()
+                        : RecommendMixer.shared().fetchNextBatch();
+            }
             return App.get().api().regionFeed(rid, page);
         }, (list, err) -> {
             if (ver != reqVersion) return;
@@ -331,18 +416,37 @@ public final class HomePage extends ShellPage {
                 }
                 return;
             }
-            nextPage++;
+            nextPage = page + 1;
+            categoryNextPage.put(targetCat, nextPage);
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
-            List<CardGrid.Card> cards = new ArrayList<>(list.size());
-            for (VideoItem v : list) cards.add(CardGrid.Card.fromVideo(v));
+
             if (reset) {
                 videos.clear();
-                videos.addAll(list);
+                Set<String> dedup = new HashSet<>();
+                List<CardGrid.Card> cards = new ArrayList<>(list.size());
+                for (VideoItem v : list) {
+                    if (v != null && !v.canonicalId().isEmpty() && !v.matchesAnyKey(dedup)) {
+                        v.registerKeys(dedup);
+                        videos.add(v);
+                        cards.add(CardGrid.Card.fromVideo(v));
+                    }
+                }
                 grid.setData(cards);
             } else {
-                videos.addAll(list);
-                grid.append(cards);
+                Set<String> existing = new HashSet<>();
+                for (VideoItem v : videos) if (v != null) v.registerKeys(existing);
+                List<CardGrid.Card> cards = new ArrayList<>(list.size());
+                for (VideoItem v : list) {
+                    if (v != null && !v.canonicalId().isEmpty() && !v.matchesAnyKey(existing)) {
+                        v.registerKeys(existing);
+                        videos.add(v);
+                        cards.add(CardGrid.Card.fromVideo(v));
+                    }
+                }
+                if (!cards.isEmpty()) {
+                    grid.append(cards);
+                }
             }
             categoryCache.put(targetCat, new ArrayList<>(videos));
         });

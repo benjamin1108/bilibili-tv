@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -21,7 +22,9 @@ import tv.bilibili.lite.ui.widget.CardGrid;
 import tv.bilibili.lite.util.Async;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 「直播」固定视口舞台（支持八大直播分区焦点悬停 120ms 自动切分区、干净清场与错误居中重试卡）。
@@ -53,7 +56,9 @@ public final class LivePage extends ShellPage {
 
     private final List<LiveRoom> rooms = new ArrayList<>();
     private final SparseArray<List<LiveRoom>> areaCache = new SparseArray<>();
+    private final SparseIntArray areaNextPage = new SparseIntArray();
     private int nextPage = 1;
+    private boolean hasMore = true;
     private boolean loading;
     private boolean initialized;
     private int reqVersion;
@@ -149,11 +154,13 @@ public final class LivePage extends ShellPage {
             }
         });
         grid.setOnNearEnd(() -> {
-            if (!loading && nextPage <= 5) load(false);
+            if (!loading && hasMore) load(false);
         });
         grid.setOnExitTop(() -> Ui.forceFocus(areaBtns[areaIdx]));
         grid.setOnViewportChange((curPage, totalPages, totalItems) -> {
-            if (!loading && totalItems > 0) pageInfoText.setText(AREAS[areaIdx] + " · " + curPage + "/" + totalPages + " 页");
+            if (!loading && totalItems > 0) {
+                pageInfoText.setText(AREAS[areaIdx] + " · " + curPage + "/" + totalPages + (hasMore ? "+" : "") + " 页");
+            }
         });
         stageFrame.addView(grid, new FrameLayout.LayoutParams(-1, -1));
     }
@@ -165,6 +172,8 @@ public final class LivePage extends ShellPage {
         if (cached != null && !cached.isEmpty()) {
             reqVersion++;
             loading = false;
+            hasMore = true;
+            nextPage = Math.max(2, areaNextPage.get(idx, 2));
             spinner.setVisibility(GONE);
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
@@ -226,6 +235,7 @@ public final class LivePage extends ShellPage {
         final int targetArea = areaIdx;
         if (reset) {
             nextPage = 1;
+            hasMore = true;
             rooms.clear();
             grid.clear();
             emptyHost.setVisibility(GONE);
@@ -241,23 +251,34 @@ public final class LivePage extends ShellPage {
             loading = false;
             spinner.setVisibility(GONE);
             if (list == null || list.isEmpty()) {
+                hasMore = false;
                 if (reset && rooms.isEmpty()) {
                     pageInfoText.setText("");
                     showErrorState();
                 }
                 return;
             }
-            nextPage++;
+            nextPage = page + 1;
+            areaNextPage.put(targetArea, nextPage);
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
+            if (reset) rooms.clear();
+            Set<Long> seen = new HashSet<>();
+            for (LiveRoom er : rooms) seen.add(er.roomId);
             List<CardGrid.Card> cards = new ArrayList<>(list.size());
-            for (LiveRoom r : list) cards.add(CardGrid.Card.fromLive(r));
+            for (LiveRoom r : list) {
+                if (r != null && r.roomId > 0 && seen.add(r.roomId)) {
+                    rooms.add(r);
+                    cards.add(CardGrid.Card.fromLive(r));
+                }
+            }
+            if (cards.isEmpty()) {
+                hasMore = false;
+                return;
+            }
             if (reset) {
-                rooms.clear();
-                rooms.addAll(list);
                 grid.setData(cards);
             } else {
-                rooms.addAll(list);
                 grid.append(cards);
             }
             areaCache.put(targetArea, new ArrayList<>(rooms));

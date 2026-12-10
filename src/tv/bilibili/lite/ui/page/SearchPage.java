@@ -31,7 +31,9 @@ import tv.bilibili.lite.util.ShareHub;
 import tv.bilibili.lite.util.Store;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 零堆叠双态「搜索」工作台：
@@ -75,6 +77,9 @@ public final class SearchPage extends ShellPage {
 
     private String activeKeyword = "";
     private int typeIdx = 0;
+    private int searchPage = 1;
+    private boolean searchLoading = false;
+    private boolean searchHasMore = true;
     private boolean inResultsMode = false;
     private boolean hotLoaded = false;
     private boolean hotLoading = false;
@@ -272,7 +277,8 @@ public final class SearchPage extends ShellPage {
         grid = new CardGrid(c, CardGrid.MODE_LANDSCAPE_16_9);
         grid.setOnPick((card, index) -> {
             if (card.payload instanceof VideoItem) {
-                VideoPlayerActivity.openPlaylist(getContext(), videoResults, index);
+                VideoPlayerActivity.openFeed(getContext(), videoResults, index,
+                        VideoPlayerActivity.FeedContext.search(activeKeyword, searchPage));
             } else if (card.payload instanceof PgcSeason) {
                 PgcSeason s = (PgcSeason) card.payload;
                 PgcDetailActivity.open(getContext(), s.seasonId, 0L, s.title);
@@ -283,9 +289,16 @@ public final class SearchPage extends ShellPage {
                 UpSpaceActivity.open(getContext(), u.mid, u.name, u.avatar);
             }
         });
+        grid.setOnNearEnd(() -> {
+            if (!searchLoading && searchHasMore && !activeKeyword.isEmpty()) {
+                loadSearchPage(false);
+            }
+        });
         grid.setOnExitTop(() -> Ui.forceFocus(typeBtns[typeIdx]));
         grid.setOnViewportChange((curPage, totalPages, totalItems) -> {
-            if (totalItems > 0) pageInfoText.setText(curPage + " / " + totalPages + " 页 · 共 " + totalItems + " 条");
+            if (totalItems > 0) {
+                pageInfoText.setText(curPage + " / " + totalPages + (searchHasMore ? "+" : "") + " 页 · 已载 " + totalItems + " 条");
+            }
         });
         resultsStage.addView(grid, Ui.lp(-1, 0, 1f));
 
@@ -491,53 +504,88 @@ public final class SearchPage extends ShellPage {
 
         activeKeyword = kw;
         switchToResultsMode(kw);
+        loadSearchPage(true);
+    }
 
+    private void loadSearchPage(final boolean reset) {
+        if (searchLoading && !reset) return;
+        final String kw = activeKeyword;
+        if (kw == null || kw.isEmpty()) return;
+
+        searchLoading = true;
         final int seq = ++searchSeq;
         final int mode = typeIdx;
+        if (reset) {
+            searchPage = 1;
+            searchHasMore = true;
+            grid.clear();
+            pageInfoText.setText("搜索中…");
+            grid.setMode(mode == 1 ? CardGrid.MODE_POSTER_3_4 : CardGrid.MODE_LANDSCAPE_16_9);
+        }
+        final int page = searchPage;
         spinner.setVisibility(VISIBLE);
-        pageInfoText.setText("搜索中…");
-        grid.setMode(mode == 1 ? CardGrid.MODE_POSTER_3_4 : CardGrid.MODE_LANDSCAPE_16_9);
 
         Async.run(() -> {
-            if (mode == 0) return App.get().api().searchVideos(kw, 1);
-            if (mode == 1) return App.get().api().searchPgc(kw, 1);
-            if (mode == 2) return App.get().api().searchLive(kw, 1);
-            return App.get().api().searchUsers(kw, 1);
+            if (mode == 0) return App.get().api().searchVideos(kw, page);
+            if (mode == 1) return App.get().api().searchPgc(kw, page);
+            if (mode == 2) return App.get().api().searchLive(kw, page);
+            return App.get().api().searchUsers(kw, page);
         }, (res, err) -> {
             if (seq != searchSeq) return;
+            searchLoading = false;
             spinner.setVisibility(GONE);
             if (res == null || ((List<?>) res).isEmpty()) {
-                grid.clear();
-                pageInfoText.setText("未找到相关" + RESULT_TABS[mode]);
-                Ui.forceFocus(backToInputBtn);
+                searchHasMore = false;
+                if (reset) {
+                    grid.clear();
+                    pageInfoText.setText("未找到相关" + RESULT_TABS[mode]);
+                    Ui.forceFocus(backToInputBtn);
+                }
                 return;
             }
+            searchPage = page + 1;
             List<CardGrid.Card> cards = new ArrayList<>();
             if (mode == 0) {
-                videoResults.clear();
+                if (reset) videoResults.clear();
+                Set<String> seen = new HashSet<>();
+                for (VideoItem ev : videoResults) ev.registerKeys(seen);
                 for (Object o : (List<?>) res) {
                     VideoItem v = (VideoItem) o;
-                    videoResults.add(v);
-                    cards.add(CardGrid.Card.fromVideo(v));
+                    if (v != null && !v.canonicalId().isEmpty() && !v.matchesAnyKey(seen)) {
+                        v.registerKeys(seen);
+                        videoResults.add(v);
+                        cards.add(CardGrid.Card.fromVideo(v));
+                    }
                 }
             } else if (mode == 1) {
-                pgcResults.clear();
+                if (reset) pgcResults.clear();
+                Set<Long> seen = new HashSet<>();
+                for (PgcSeason es : pgcResults) seen.add(es.seasonId);
                 for (Object o : (List<?>) res) {
                     PgcSeason s = (PgcSeason) o;
-                    pgcResults.add(s);
-                    cards.add(CardGrid.Card.fromPgc(s));
+                    if (s != null && s.seasonId > 0 && seen.add(s.seasonId)) {
+                        pgcResults.add(s);
+                        cards.add(CardGrid.Card.fromPgc(s));
+                    }
                 }
             } else if (mode == 2) {
-                liveResults.clear();
+                if (reset) liveResults.clear();
+                Set<Long> seen = new HashSet<>();
+                for (LiveRoom er : liveResults) seen.add(er.roomId);
                 for (Object o : (List<?>) res) {
                     LiveRoom r = (LiveRoom) o;
-                    liveResults.add(r);
-                    cards.add(CardGrid.Card.fromLive(r));
+                    if (r != null && r.roomId > 0 && seen.add(r.roomId)) {
+                        liveResults.add(r);
+                        cards.add(CardGrid.Card.fromLive(r));
+                    }
                 }
             } else {
-                userResults.clear();
+                if (reset) userResults.clear();
+                Set<Long> seen = new HashSet<>();
+                for (UserProfile eu : userResults) seen.add(eu.mid);
                 for (Object o : (List<?>) res) {
                     UserProfile u = (UserProfile) o;
+                    if (u == null || u.mid <= 0 || !seen.add(u.mid)) continue;
                     userResults.add(u);
                     CardGrid.Card c = new CardGrid.Card();
                     c.id = "up" + u.mid;
@@ -550,8 +598,16 @@ public final class SearchPage extends ShellPage {
                     cards.add(c);
                 }
             }
-            grid.setData(cards);
-            grid.post(grid::focusFirst);
+            if (cards.isEmpty()) {
+                searchHasMore = false;
+                return;
+            }
+            if (reset) {
+                grid.setData(cards);
+                grid.post(grid::focusFirst);
+            } else {
+                grid.append(cards);
+            }
         });
     }
 

@@ -10,8 +10,10 @@ import tv.bilibili.lite.App;
 import tv.bilibili.lite.model.VideoItem;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -78,6 +80,76 @@ public final class Store {
 
     public boolean autoNext() { return prefs.getBoolean("auto_next", true); }
     public void setAutoNext(boolean v) { prefs.edit().putBoolean("auto_next", v).apply(); }
+
+    // ---- 推荐流破圈探索比例（在个人兴趣流中无重复混入热门与少看分区内容）
+    public static final int[] EXPLORE_RATIOS = {0, 15, 25, 35, 50, 65};
+    public static final String[] EXPLORE_SHORT_LABELS = {
+            "纯兴趣 0%", "破圈 15%", "破圈 25%", "破圈 35%", "破圈 50%", "破圈 65%"
+    };
+    public static final String[] EXPLORE_OPTION_LINES = {
+            "纯个人兴趣 (0%)\t仅 B 站个性化推荐",
+            "轻度探索 (15%)\t约每 7 条穿插 1 条热门/少看分区",
+            "均衡破圈 (25% · 推荐)\t约每 4 条穿插 1 条热门/少看分区",
+            "进阶拓宽 (35%)\t约每 3 条穿插 1 条跨领域内容",
+            "五五均衡 (50%)\t个人兴趣与热门跨区各占一半",
+            "深度漫游 (65%)\t大幅探索平时少看的热门与宝藏领域"
+    };
+
+    public int exploreRatioIndex() {
+        int idx = prefs.getInt("explore_ratio_idx" + acctSuffix(), 2); // 默认 25% 均衡破圈
+        return Math.max(0, Math.min(EXPLORE_RATIOS.length - 1, idx));
+    }
+
+    public void setExploreRatioIndex(int idx) {
+        int clamped = Math.max(0, Math.min(EXPLORE_RATIOS.length - 1, idx));
+        prefs.edit().putInt("explore_ratio_idx" + acctSuffix(), clamped).apply();
+    }
+
+    public int exploreRatioPercent() {
+        return EXPLORE_RATIOS[exploreRatioIndex()];
+    }
+
+    public String exploreShortLabel() {
+        return EXPLORE_SHORT_LABELS[exploreRatioIndex()];
+    }
+
+    /** 记录用户实际消费的内容一级分区频次，供破圈推荐引擎识别「平时不怎么看的领域」。 */
+    public synchronized void recordRegionInterest(int mainRid, int weight) {
+        if (mainRid <= 0 || weight <= 0) return;
+        Map<Integer, Integer> counts = regionInterestCounts();
+        int cur = counts.containsKey(mainRid) ? counts.get(mainRid) : 0;
+        counts.put(mainRid, cur + weight);
+        int total = 0;
+        for (int v : counts.values()) total += v;
+        if (total > 240) {
+            for (Map.Entry<Integer, Integer> e : counts.entrySet()) {
+                e.setValue(Math.max(1, e.getValue() / 2));
+            }
+        }
+        JSONObject obj = new JSONObject();
+        for (Map.Entry<Integer, Integer> e : counts.entrySet()) {
+            try { obj.put(String.valueOf(e.getKey()), e.getValue()); } catch (Exception ignored) {}
+        }
+        prefs.edit().putString("region_interest" + acctSuffix(), obj.toString()).apply();
+    }
+
+    public synchronized Map<Integer, Integer> regionInterestCounts() {
+        Map<Integer, Integer> out = new HashMap<>();
+        String raw = prefs.getString("region_interest" + acctSuffix(), "{}");
+        try {
+            JSONObject obj = new JSONObject(raw);
+            JSONArray names = obj.names();
+            if (names != null) {
+                for (int i = 0; i < names.length(); i++) {
+                    String k = names.optString(i, "");
+                    int rid = Integer.parseInt(k);
+                    int val = obj.optInt(k, 0);
+                    if (rid > 0 && val > 0) out.put(rid, val);
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
 
     // ---- 高可靠弹幕设置
     public boolean danmakuOn() { return prefs.getBoolean("dm_on", true); }
@@ -247,6 +319,8 @@ public final class Store {
                 .remove("seen" + s)
                 .remove("search_hist" + s)
                 .remove("fresh_idx" + s)
+                .remove("region_interest" + s)
+                .remove("explore_ratio_idx" + s)
                 .apply();
     }
 }

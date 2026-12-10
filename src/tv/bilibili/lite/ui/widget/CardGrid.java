@@ -158,6 +158,8 @@ public final class CardGrid extends FrameLayout {
 
     private int pendingFocusDataIndex = -1;
     private long lastRowStepMs;
+    private long waitingBottomDownAtMs;
+    private int waitingBottomCol = 0;
 
     public CardGrid(Context c) {
         this(c, MODE_LANDSCAPE_16_9);
@@ -334,6 +336,7 @@ public final class CardGrid extends FrameLayout {
         data.clear();
         if (cards != null) data.addAll(cards);
         topRow = 0;
+        waitingBottomDownAtMs = 0L;
         rebindVisibleSlots(0);
         if (hadFocus && !data.isEmpty()) {
             focusIndex(0);
@@ -342,12 +345,36 @@ public final class CardGrid extends FrameLayout {
             pendingFocusDataIndex = -1;
             focusIndex(target);
         }
+        // 首屏行数较少时提前预热下一批，确保连续下刷零等待
+        if (!data.isEmpty() && totalRows() <= VISIBLE_ROWS + 2 && onNearEnd != null) {
+            post(onNearEnd);
+        }
     }
 
     public void append(List<Card> cards) {
         if (cards == null || cards.isEmpty()) return;
+        int prevRows = totalRows();
         data.addAll(cards);
         rebindVisibleSlots(0);
+        // 若用户刚在底部按了 ↓ 等待续流（1.5s 内且焦点仍在末行），数据到达后自动顺滑推进一步！
+        if (waitingBottomDownAtMs > 0L
+                && SystemClock.uptimeMillis() - waitingBottomDownAtMs < 1500L
+                && hasFocus()
+                && totalRows() > prevRows) {
+            waitingBottomDownAtMs = 0L;
+            int slot = focusedSlotIndex();
+            if (slot >= 0 && (topRow + slot / cols) == prevRows - 1) {
+                int nextDataIdx = Math.min(data.size() - 1, prevRows * cols + waitingBottomCol);
+                int nextCol = nextDataIdx % cols;
+                if (slot / cols == 0) {
+                    Ui.forceFocus(slots.get(cols + nextCol));
+                } else {
+                    topRow++;
+                    rebindVisibleSlots(1);
+                    Ui.forceFocus(slots.get(cols + nextCol));
+                }
+            }
+        }
     }
 
     public void clear() {
@@ -509,9 +536,12 @@ public final class CardGrid extends FrameLayout {
 
             int curGlobalRow = topRow + r;
             if (curGlobalRow + 1 >= tr) {
+                waitingBottomDownAtMs = now;
+                waitingBottomCol = c;
                 if (onNearEnd != null) onNearEnd.run();
                 return true;
             }
+            waitingBottomDownAtMs = 0L;
             int nextDataIdx = Math.min(data.size() - 1, (curGlobalRow + 1) * cols + c);
             int nextCol = nextDataIdx % cols;
             if (r == 0) {
@@ -521,7 +551,8 @@ public final class CardGrid extends FrameLayout {
                 rebindVisibleSlots(1);
                 Ui.forceFocus(slots.get(cols + nextCol));
             }
-            if (topRow + VISIBLE_ROWS + 1 >= tr && onNearEnd != null) {
+            // 提前 3 行（12~18 张卡片）静默触发预加载，实现真正的无感无限滚动
+            if (topRow + VISIBLE_ROWS + 3 >= tr && onNearEnd != null) {
                 onNearEnd.run();
             }
             return true;

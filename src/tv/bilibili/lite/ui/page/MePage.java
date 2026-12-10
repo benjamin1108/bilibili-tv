@@ -32,6 +32,7 @@ import tv.bilibili.lite.util.AccountVault;
 import tv.bilibili.lite.util.Async;
 import tv.bilibili.lite.util.Images;
 import tv.bilibili.lite.util.PlaybackMemory;
+import tv.bilibili.lite.util.RecommendMixer;
 import tv.bilibili.lite.util.ShareHub;
 import tv.bilibili.lite.util.Store;
 import tv.bilibili.lite.util.VideoCache;
@@ -673,25 +674,44 @@ public final class MePage extends ShellPage {
             });
         }));
 
+        items.add(new BentoItem("推荐流破圈探索比例", s.exploreShortLabel(),
+                "在兴趣流中零重复穿插热门与少看分区内容", card -> {
+            if (act == null) return;
+            TvDialog.choose(act, "推荐流破圈探索比例",
+                    "在您的个人兴趣推荐流中，无重复穿插全站热门与平时少看分区的优质视频",
+                    Store.EXPLORE_OPTION_LINES, s.exploreRatioIndex(), card, pick -> {
+                        s.setExploreRatioIndex(pick);
+                        RecommendMixer.shared().onRatioChanged();
+                        rebuildPlaybackSettingsBento();
+                        if (host != null) host.notice("推荐流策略已更新：" + s.exploreShortLabel());
+                    });
+        }));
+
         items.add(new BentoItem("视频硬件解码器", s.preferHevc() ? "H.265 (HEVC 省流)" : "H.264 (AVC 兼容最佳)",
                 "老款电视盒建议保持 H.264", card -> {
             s.setPreferHevc(!s.preferHevc());
             rebuildPlaybackSettingsBento();
         }));
 
-        items.add(new BentoItem("默认播放倍速", SPEED_LABELS[spIdx],
-                "播放中长按右键也可临时 2.0x 快进", card -> {
+        items.add(new BentoItem("倍速与自动连播",
+                SPEED_LABELS[spIdx] + " · " + (s.autoNext() ? "连播开" : "连播关"),
+                "全屏播放按 ↑ / ↓ 可随时无限切视频", card -> {
             if (act == null) return;
-            TvDialog.choose(act, "默认播放倍速", null, SPEED_LABELS, spIdx, card, pick -> {
-                s.setSpeedIndex(pick);
-                rebuildPlaybackSettingsBento();
+            String[] subOpts = {
+                    "默认播放倍速\t" + SPEED_LABELS[spIdx],
+                    "播完自动连播下一条\t" + (s.autoNext() ? "开启" : "关闭")
+            };
+            TvDialog.options(act, "倍速与连播设置", null, subOpts, -1, 0, card, sub -> {
+                if (sub == 0) {
+                    TvDialog.choose(act, "默认播放倍速", null, SPEED_LABELS, spIdx, card, pick -> {
+                        s.setSpeedIndex(pick);
+                        rebuildPlaybackSettingsBento();
+                    });
+                } else {
+                    s.setAutoNext(!s.autoNext());
+                    rebuildPlaybackSettingsBento();
+                }
             });
-        }));
-
-        items.add(new BentoItem("自动连播下一条", s.autoNext() ? "已开启" : "已关闭",
-                "全屏播放时按 ↑ / ↓ 可随时手动切视频", card -> {
-            s.setAutoNext(!s.autoNext());
-            rebuildPlaybackSettingsBento();
         }));
 
         items.add(new BentoItem("界面外观主题", Ui.THEME_LABELS[Ui.themeMode(c)],
@@ -702,7 +722,7 @@ public final class MePage extends ShellPage {
         }));
 
         items.add(new BentoItem("清理磁盘缓存", "释放图片与视频空间",
-                "哔哩哔哩 TV v1.1.0 · 全架构纯净包", card -> {
+                "哔哩哔哩 TV v1.2.0 · 全架构纯净包", card -> {
             Images.clear();
             VideoCache.clearCache(c);
             if (host != null) host.notice("图片与视频缓存已清理完毕");

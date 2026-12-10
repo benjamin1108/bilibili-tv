@@ -5,6 +5,7 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -23,7 +24,9 @@ import tv.bilibili.lite.ui.widget.TvDialog;
 import tv.bilibili.lite.util.Async;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 「热门」固定视口舞台（支持子榜单焦点悬停 120ms 自动切榜、干净清场与错误居中重试卡）。
@@ -59,7 +62,9 @@ public final class HotPage extends ShellPage {
 
     private final List<VideoItem> videos = new ArrayList<>();
     private final SparseArray<List<VideoItem>> tabCache = new SparseArray<>();
+    private final SparseIntArray tabNextPage = new SparseIntArray();
     private int nextPage = 1;
+    private boolean hasMore = true;
     private boolean loading;
     private boolean initialized;
     private int reqVersion;
@@ -142,17 +147,30 @@ public final class HotPage extends ShellPage {
 
         grid.setOnPick((card, index) -> {
             if (index >= 0 && index < videos.size()) {
-                VideoPlayerActivity.openPlaylist(getContext(), videos, index);
+                int code = RANK_RIDS[tabIdx];
+                VideoPlayerActivity.FeedContext ctx;
+                if (code == -1) {
+                    ctx = VideoPlayerActivity.FeedContext.popular(nextPage);
+                } else if (code == -2) {
+                    ctx = VideoPlayerActivity.FeedContext.weekly(nextPage);
+                } else if (code > 0) {
+                    ctx = VideoPlayerActivity.FeedContext.region(code, Math.max(1, nextPage - 1));
+                } else {
+                    ctx = VideoPlayerActivity.FeedContext.popular(Math.max(1, nextPage - 1));
+                }
+                VideoPlayerActivity.openFeed(getContext(), videos, index, ctx);
             }
         });
         grid.setOnNearEnd(() -> {
-            if (!loading && RANK_RIDS[tabIdx] == -1 && nextPage <= 8) {
+            if (!loading && hasMore) {
                 load(false);
             }
         });
         grid.setOnExitTop(() -> Ui.forceFocus(tabIdx < PRIMARY_COUNT ? primaryBtns[tabIdx] : regionRankBtn));
         grid.setOnViewportChange((curPage, totalPages, totalItems) -> {
-            if (!loading && totalItems > 0) pageInfoText.setText(SUB_TABS[tabIdx] + " · " + curPage + "/" + totalPages + " 页");
+            if (!loading && totalItems > 0) {
+                pageInfoText.setText(SUB_TABS[tabIdx] + " · " + curPage + "/" + totalPages + (hasMore ? "+" : "") + " 页");
+            }
         });
         stageFrame.addView(grid, new FrameLayout.LayoutParams(-1, -1));
     }
@@ -210,6 +228,8 @@ public final class HotPage extends ShellPage {
         if (cached != null && !cached.isEmpty()) {
             reqVersion++;
             loading = false;
+            hasMore = true;
+            nextPage = Math.max(2, tabNextPage.get(idx, 2));
             spinner.setVisibility(GONE);
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
@@ -273,6 +293,7 @@ public final class HotPage extends ShellPage {
         final int targetTab = tabIdx;
         if (reset) {
             nextPage = 1;
+            hasMore = true;
             videos.clear();
             grid.clear();
             emptyHost.setVisibility(GONE);
@@ -285,31 +306,58 @@ public final class HotPage extends ShellPage {
         final int page = nextPage;
         Async.run(() -> {
             if (code == -1) return App.get().api().popularFeed(page);
-            if (code == -2) return App.get().api().weeklyMustWatch();
-            if (code == -3) return App.get().api().preciousMustWatch();
-            return App.get().api().rankingFeed(code);
+            if (code == -2) return App.get().api().weeklyMustWatch(page);
+            if (code == -3) {
+                return page == 1 ? App.get().api().preciousMustWatch() : App.get().api().popularFeed(page - 1);
+            }
+            if (code == 0) {
+                return page == 1 ? App.get().api().rankingFeed(0) : App.get().api().popularFeed(page - 1);
+            }
+            return page == 1 ? App.get().api().rankingFeed(code) : App.get().api().regionFeed(code, page - 1);
         }, (list, err) -> {
             if (ver != reqVersion) return;
             loading = false;
             spinner.setVisibility(GONE);
             if (list == null || list.isEmpty()) {
+                hasMore = false;
                 if (reset && videos.isEmpty()) {
                     pageInfoText.setText("");
                     showErrorState();
                 }
                 return;
             }
-            nextPage++;
+            nextPage = page + 1;
+            tabNextPage.put(targetTab, nextPage);
             emptyHost.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
-            List<CardGrid.Card> cards = new ArrayList<>(list.size());
-            for (VideoItem v : list) cards.add(CardGrid.Card.fromVideo(v));
             if (reset) {
                 videos.clear();
-                videos.addAll(list);
+                Set<String> dedup = new HashSet<>();
+                List<CardGrid.Card> cards = new ArrayList<>(list.size());
+                for (VideoItem v : list) {
+                    if (v != null && !v.canonicalId().isEmpty() && !v.matchesAnyKey(dedup)) {
+                        v.registerKeys(dedup);
+                        videos.add(v);
+                        cards.add(CardGrid.Card.fromVideo(v));
+                    }
+                }
                 grid.setData(cards);
             } else {
-                videos.addAll(list);
+                Set<String> existing = new HashSet<>();
+                for (VideoItem v : videos) if (v != null) v.registerKeys(existing);
+                List<CardGrid.Card> cards = new ArrayList<>(list.size());
+                for (VideoItem v : list) {
+                    if (v != null && !v.canonicalId().isEmpty() && !v.matchesAnyKey(existing)) {
+                        v.registerKeys(existing);
+                        videos.add(v);
+                        cards.add(CardGrid.Card.fromVideo(v));
+                    }
+                }
+                if (cards.isEmpty()) {
+                    // 当前页与榜单Top100完全重合时，自动跨页再探一页
+                    if (page <= 3) load(false);
+                    return;
+                }
                 grid.append(cards);
             }
             tabCache.put(targetTab, new ArrayList<>(videos));

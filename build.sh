@@ -38,8 +38,8 @@ esac
 BT="$SDK/build-tools/35.0.0"
 PLATFORM="$SDK/platforms/android-35/android.jar"
 OUT="$ROOT/build"
-VERSION_CODE="${BILI_VERSION_CODE:-1103}"
-VERSION_NAME="${BILI_VERSION_NAME:-1.1.1}"
+VERSION_CODE="${BILI_VERSION_CODE:-1200}"
+VERSION_NAME="${BILI_VERSION_NAME:-1.2.0}"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"

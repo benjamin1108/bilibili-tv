@@ -197,7 +197,7 @@ public final class BiliApi {
     // ------------------------------------------------------------------ 2. 首页推荐与全部分区
     public List<VideoItem> recommendFeed(int freshIdx, Set<String> excludeIds) throws Exception {
         Map<String, String> p = new LinkedHashMap<>();
-        p.put("ps", "16");
+        p.put("ps", "30");
         p.put("fresh_type", "4");
         p.put("fresh_idx", String.valueOf(Math.max(1, freshIdx)));
         p.put("fresh_idx_1h", String.valueOf(Math.max(1, freshIdx)));
@@ -214,10 +214,10 @@ public final class BiliApi {
             JSONObject o = items.optJSONObject(i);
             if (o == null) continue;
             String gt = o.optString("goto", "av");
-            if (!"av".equals(gt) && !gt.isEmpty()) continue; // Skip ad cards
+            if (!"av".equals(gt) && !gt.isEmpty()) continue; // Skip ad / live promotion cards
             VideoItem v = parseStandardArchive(o);
-            if (v != null && !v.bvid.isEmpty()) {
-                if (excludeIds != null && excludeIds.contains(v.bvid) && items.length() > 6) continue;
+            if (v != null && (!v.bvid.isEmpty() || v.aid > 0)) {
+                if (excludeIds != null && v.matchesAnyKey(excludeIds)) continue;
                 out.add(v);
             }
         }
@@ -225,43 +225,50 @@ public final class BiliApi {
     }
 
     /**
-     * 分区热门与最新活跃投稿流（兼容 B 站 2026 线上接口）：
-     * 旧版 dynamic/region 已全线下线返回 -404；现改为按分区核心二级子分区拉取 newlist_rank 近 7 日活跃稿件并交错去重，
-     * 若盒子系统时钟未同步导致日期区间为空，自动无缝兜底至 ranking/v2 分区排行榜。
+     * 分区热门与最新活跃投稿流（支持深度翻页与多时间窗自动延展）：
+     * - 第 1..4 页拉取近 7 日高热度投稿，第 5..8 页自动延展至近 30 日，第 9 页起延展至近 120 日，确保无限下拉不断流；
+     * - 同时交错该分区下 2~3 个主力二级子分区并去重。
      */
     public List<VideoItem> regionFeed(int rid, int page) throws Exception {
         wbi.ensureDeviceCookies();
         int[] subTids = mapRegionSubTids(rid);
         int pn = Math.max(1, page);
+        int windowIdx = (pn - 1) / 4;
+        int subPage = ((pn - 1) % 4) + 1;
+        int lookbackDays = windowIdx == 0 ? 7 : (windowIdx == 1 ? 30 : 120);
 
         SimpleDateFormat fmt = new SimpleDateFormat("yyyyMMdd", Locale.US);
         fmt.setTimeZone(TimeZone.getTimeZone("GMT+8"));
         Calendar cal = Calendar.getInstance(TimeZone.getTimeZone("GMT+8"));
+        if (windowIdx == 1) cal.add(Calendar.DAY_OF_YEAR, -7);
+        else if (windowIdx >= 2) cal.add(Calendar.DAY_OF_YEAR, -30 * (windowIdx - 1));
         String timeTo = fmt.format(cal.getTime());
-        cal.add(Calendar.DAY_OF_YEAR, -7);
+        cal.add(Calendar.DAY_OF_YEAR, -lookbackDays);
         String timeFrom = fmt.format(cal.getTime());
 
-        List<VideoItem> primary = fetchNewlistRank(subTids[0], pn, 16, timeFrom, timeTo);
-        List<VideoItem> secondary = subTids.length > 1
-                ? fetchNewlistRank(subTids[1], pn, 12, timeFrom, timeTo)
-                : new ArrayList<VideoItem>();
+        List<List<VideoItem>> buckets = new ArrayList<>();
+        int subLimit = Math.min(3, subTids.length);
+        for (int s = 0; s < subLimit; s++) {
+            buckets.add(fetchNewlistRank(subTids[s], subPage, 14, timeFrom, timeTo));
+        }
 
         List<VideoItem> merged = new ArrayList<>();
         Set<String> seen = new HashSet<>();
-        int maxLen = Math.max(primary.size(), secondary.size());
+        int maxLen = 0;
+        for (List<VideoItem> b : buckets) if (b.size() > maxLen) maxLen = b.size();
         for (int i = 0; i < maxLen; i++) {
-            if (i < primary.size()) {
-                VideoItem v = primary.get(i);
-                if (!v.canonicalId().isEmpty() && seen.add(v.canonicalId())) merged.add(v);
-            }
-            if (i < secondary.size()) {
-                VideoItem v = secondary.get(i);
-                if (!v.canonicalId().isEmpty() && seen.add(v.canonicalId())) merged.add(v);
+            for (List<VideoItem> b : buckets) {
+                if (i < b.size()) {
+                    VideoItem v = b.get(i);
+                    if (!v.canonicalId().isEmpty() && !v.matchesAnyKey(seen)) {
+                        v.registerKeys(seen);
+                        merged.add(v);
+                    }
+                }
             }
         }
         if (!merged.isEmpty()) return merged;
 
-        // 兜底：若盒子本地系统时钟异常或当页无结果，回退至 WBI 分区排行榜
         if (pn == 1) {
             return rankingFeed(rid);
         }
@@ -293,24 +300,29 @@ public final class BiliApi {
 
     private static int[] mapRegionSubTids(int rid) {
         switch (rid) {
-            case 1:   return new int[]{24, 27};   // 动画：MAD·AMV + 综合
-            case 4:   return new int[]{17, 171};  // 游戏：单机游戏 + 电子竞技
-            case 36:  return new int[]{201, 124}; // 知识：科学科普 + 社科·法律·心理
-            case 188: return new int[]{95, 230};  // 科技：数码 + 软件应用
-            case 181: return new int[]{182, 183}; // 影视：影视杂谈 + 影视剪辑
-            case 3:   return new int[]{28, 31};   // 音乐：原创音乐 + 翻唱
-            case 211: return new int[]{76, 212};  // 美食：美食制作 + 美食侦探
-            case 119: return new int[]{22, 26};   // 鬼畜：鬼畜调教 + 音MAD
-            case 160: return new int[]{138, 21};  // 生活：搞笑 + 日常
-            case 234: return new int[]{235, 164}; // 运动：篮球·足球 + 健身
+            case 1:   return new int[]{24, 27, 25};    // 动画：MAD·AMV + 综合 + MMD
+            case 4:   return new int[]{17, 171, 172};  // 游戏：单机游戏 + 电子竞技 + 手机游戏
+            case 36:  return new int[]{201, 124, 228}; // 知识：科学科普 + 社科·法律·心理 + 人文历史
+            case 188: return new int[]{95, 230, 231};  // 科技：数码 + 软件应用 + 计算机技术
+            case 181: return new int[]{182, 183, 85};  // 影视：影视杂谈 + 影视剪辑 + 短片
+            case 3:   return new int[]{28, 31, 130};   // 音乐：原创音乐 + 翻唱 + 音乐综合
+            case 211: return new int[]{76, 212, 213};  // 美食：美食制作 + 美食侦探 + 美食测评
+            case 119: return new int[]{22, 26, 126};   // 鬼畜：鬼畜调教 + 音MAD + 人力VOCALOID
+            case 160: return new int[]{138, 21, 161};  // 生活：搞笑 + 日常 + 手工
+            case 234: return new int[]{235, 164, 236}; // 运动：篮球·足球 + 健身 + 竞技体育
+            case 217: return new int[]{217, 75};       // 动物圈
+            case 223: return new int[]{223, 258};      // 汽车
+            case 129: return new int[]{20, 198};       // 舞蹈
             default:  return new int[]{rid};
         }
     }
 
+    private volatile List<Integer> cachedWeeklyNumbers;
+
     // ------------------------------------------------------------------ 3. 热门 / 排行榜 / 每周必看 / 入站必刷
     public List<VideoItem> popularFeed(int page) throws Exception {
         wbi.ensureDeviceCookies();
-        Http.Resp r = Http.get("https://api.bilibili.com/x/web-interface/popular?ps=20&pn=" + Math.max(1, page),
+        Http.Resp r = Http.get("https://api.bilibili.com/x/web-interface/popular?ps=24&pn=" + Math.max(1, page),
                 null, cookies);
         JSONObject d = new JSONObject(r.text).optJSONObject("data");
         return parseArchiveArray(d == null ? null : d.optJSONArray("list"));
@@ -330,27 +342,54 @@ public final class BiliApi {
 
     public List<VideoItem> preciousMustWatch() throws Exception {
         wbi.ensureDeviceCookies();
-        Http.Resp r = Http.get("https://api.bilibili.com/x/web-interface/popular/precious?page_size=60&page=1",
+        Http.Resp r = Http.get("https://api.bilibili.com/x/web-interface/popular/precious?page_size=85&page=1",
                 null, cookies);
         JSONObject d = new JSONObject(r.text).optJSONObject("data");
         return parseArchiveArray(d == null ? null : d.optJSONArray("list"));
     }
 
     public List<VideoItem> weeklyMustWatch() throws Exception {
+        return weeklyMustWatch(1);
+    }
+
+    /** 按期数翻页获取「每周必看」（page=1 为最新期，page=2,3,4... 持续向历史往期无限回溯）。 */
+    public List<VideoItem> weeklyMustWatch(int page) throws Exception {
         wbi.ensureDeviceCookies();
-        Http.Resp s = Http.get("https://api.bilibili.com/x/web-interface/popular/series/list", null, cookies);
-        JSONObject sd = new JSONObject(s.text).optJSONObject("data");
-        int latestNumber = 1;
-        if (sd != null) {
-            JSONArray list = sd.optJSONArray("list");
-            if (list != null && list.length() > 0) {
-                latestNumber = list.optJSONObject(0).optInt("number", 1);
+        List<Integer> nums = cachedWeeklyNumbers;
+        if (nums == null || nums.isEmpty()) {
+            Http.Resp s = Http.get("https://api.bilibili.com/x/web-interface/popular/series/list", null, cookies);
+            JSONObject sd = new JSONObject(s.text).optJSONObject("data");
+            List<Integer> parsed = new ArrayList<>();
+            if (sd != null) {
+                JSONArray list = sd.optJSONArray("list");
+                if (list != null) {
+                    for (int i = 0; i < list.length(); i++) {
+                        JSONObject item = list.optJSONObject(i);
+                        int n = item == null ? 0 : item.optInt("number", 0);
+                        if (n > 0) parsed.add(n);
+                    }
+                }
+            }
+            if (!parsed.isEmpty()) {
+                cachedWeeklyNumbers = parsed;
+                nums = parsed;
             }
         }
-        Http.Resp r = Http.get("https://api.bilibili.com/x/web-interface/popular/series/one?number=" + latestNumber,
+        int idx = Math.max(0, page - 1);
+        if (nums != null && idx >= nums.size()) {
+            return new ArrayList<>();
+        }
+        int targetNumber = (nums != null && !nums.isEmpty()) ? nums.get(idx) : 1;
+        Http.Resp r = Http.get("https://api.bilibili.com/x/web-interface/popular/series/one?number=" + targetNumber,
                 null, cookies);
         JSONObject d = new JSONObject(r.text).optJSONObject("data");
-        return parseArchiveArray(d == null ? null : d.optJSONArray("list"));
+        List<VideoItem> list = parseArchiveArray(d == null ? null : d.optJSONArray("list"));
+        for (VideoItem v : list) {
+            if (v.badge == null || v.badge.isEmpty()) {
+                v.badge = "第" + targetNumber + "期必看";
+            }
+        }
+        return list;
     }
 
     // ------------------------------------------------------------------ 4. 番剧与影视 (PGC: 1=番剧, 4=国创, 2=电影, 3=纪录片, 5=电视剧, 7=综艺)
@@ -584,17 +623,29 @@ public final class BiliApi {
         return baseRoom;
     }
 
-    // ------------------------------------------------------------------ 6. 关注动态（登录态）
+    // ------------------------------------------------------------------ 6. 关注动态（登录态 · 支持 offset 无限翻页）
+    public static final class DynamicFeedPage {
+        public final List<VideoItem> items = new ArrayList<>();
+        public String nextOffset = "";
+        public boolean hasMore = false;
+    }
+
     public List<VideoItem> dynamicVideoFeed(String offset) throws Exception {
-        if (!loggedIn()) return new ArrayList<>();
+        return dynamicVideoFeedPage(offset).items;
+    }
+
+    public DynamicFeedPage dynamicVideoFeedPage(String offset) throws Exception {
+        DynamicFeedPage page = new DynamicFeedPage();
+        if (!loggedIn()) return page;
         String url = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?type=video&timezone_offset=-480";
         if (offset != null && !offset.isEmpty()) url += "&offset=" + Http.enc(offset);
         Http.Resp r = Http.get(url, null, cookies);
         JSONObject d = new JSONObject(r.text).optJSONObject("data");
-        List<VideoItem> out = new ArrayList<>();
-        if (d == null) return out;
+        if (d == null) return page;
+        page.nextOffset = d.optString("offset", "");
+        page.hasMore = d.optBoolean("has_more", false);
         JSONArray items = d.optJSONArray("items");
-        if (items == null) return out;
+        if (items == null) return page;
         for (int i = 0; i < items.length(); i++) {
             JSONObject it = items.optJSONObject(i);
             if (it == null) continue;
@@ -624,9 +675,9 @@ public final class BiliApi {
                 String pubText = author.optString("pub_time", "");
                 if (!pubText.isEmpty()) v.rcmdReason = pubText;
             }
-            if (!v.bvid.isEmpty()) out.add(v);
+            if (!v.bvid.isEmpty()) page.items.add(v);
         }
-        return out;
+        return page;
     }
 
     // ------------------------------------------------------------------ 7. 全站搜索（热搜词 + 视频 / 番剧 / 直播 / UP主）
@@ -1374,6 +1425,8 @@ public final class BiliApi {
         v.desc = o.optString("desc", "");
         v.durationSec = o.optInt("duration", 0);
         v.pubDate = o.optLong("pubdate", o.optLong("ctime", 0));
+        v.tid = o.optInt("tid", o.optInt("typeid", 0));
+        v.tname = o.optString("tname", o.optString("typename", ""));
 
         JSONObject owner = o.optJSONObject("owner");
         if (owner != null) {
