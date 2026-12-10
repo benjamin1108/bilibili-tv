@@ -6,6 +6,7 @@ import android.os.Bundle;
 
 import tv.bilibili.lite.net.BiliApi;
 import tv.bilibili.lite.util.AccountVault;
+import tv.bilibili.lite.util.Async;
 import tv.bilibili.lite.util.Diag;
 import tv.bilibili.lite.util.PlaybackMemory;
 import tv.bilibili.lite.util.ShareHub;
@@ -50,6 +51,7 @@ public final class App extends Application {
         accounts = new AccountVault(this, api, store);
         accounts.syncCurrentSessionToVault();
         PlaybackMemory.hydrateFromHistory(store.localHistory());
+        syncCloudHistoryToMemoryAsync();
 
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             @Override public void onActivityCreated(Activity a, Bundle b) { currentActivity = a; }
@@ -65,6 +67,19 @@ public final class App extends Application {
 
         ShareHub.start(store);
         startSessionHeartbeat();
+    }
+
+    public void syncCloudHistoryToMemoryAsync() {
+        if (api == null || !api.loggedIn()) return;
+        Async.runBg(() -> api.cloudHistory(), (cloud, err) -> {
+            if (cloud != null && !cloud.isEmpty()) {
+                PlaybackMemory.hydrateFromCloudHistory(cloud);
+                Activity act = currentActivity;
+                if (act instanceof MainActivity && !act.isFinishing()) {
+                    ((MainActivity) act).onPlaybackMemoryHydrated();
+                }
+            }
+        });
     }
 
     private void installCrashLogger() {

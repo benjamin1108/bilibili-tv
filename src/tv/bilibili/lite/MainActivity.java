@@ -364,6 +364,13 @@ public final class MainActivity extends Activity implements ShellHost {
         refreshResumePill();
     }
 
+    public void onPlaybackMemoryHydrated() {
+        refreshResumePill();
+        if (pages[selected] != null) {
+            pages[selected].onShow();
+        }
+    }
+
     private void refreshResumePill() {
         if (resumePill == null) return;
         PlaybackMemory.Record rec = PlaybackMemory.sessionLast();

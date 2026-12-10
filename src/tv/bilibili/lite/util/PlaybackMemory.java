@@ -80,14 +80,57 @@ public final class PlaybackMemory {
 
     public static synchronized void hydrateFromHistory(List<VideoItem> history) {
         if (history == null || history.isEmpty()) return;
+        Record newestUnfinished = null;
         // Traverse oldest -> newest so newest overwrites
         for (int i = history.size() - 1; i >= 0; i--) {
             VideoItem v = history.get(i);
             if (v == null || v.progressSec <= 1) continue;
+            Record prev = findVideo(v);
+            long itemTsMs = v.viewedAt > 0 ? (v.viewedAt * 1000L) : 0L;
+            if (prev != null && prev.updatedAtMs > 0 && itemTsMs > 0 && prev.updatedAtMs > itemTsMs + 2000L) {
+                if (!prev.finished && prev.positionMs >= 1000L) newestUnfinished = prev;
+                continue;
+            }
             long posMs = v.progressSec * 1000L;
             long durMs = v.durationSec > 0 ? v.durationSec * 1000L : 0L;
-            Record r = buildRecord(v, v.cid, v.lastPartIndex, "", posMs, durMs, false);
+            boolean fin = durMs > 12_000L && posMs >= durMs - 2500L;
+            Record r = buildRecord(v, v.cid, v.lastPartIndex, "", posMs, durMs, fin);
+            if (itemTsMs > 0) r.updatedAtMs = itemTsMs;
             indexRecord(r, false);
+            if (!r.finished && r.positionMs >= 1000L) {
+                newestUnfinished = r;
+            }
+        }
+        if (sessionLast == null && newestUnfinished != null) {
+            sessionLast = newestUnfinished;
+        }
+    }
+
+    /** 从 B 站云端历史补充跨端/升级前的观看进度（本地已有更新记录时绝不覆盖）。 */
+    public static synchronized void hydrateFromCloudHistory(List<VideoItem> cloud) {
+        if (cloud == null || cloud.isEmpty()) return;
+        Record newestCandidate = null;
+        for (int i = cloud.size() - 1; i >= 0; i--) {
+            VideoItem v = cloud.get(i);
+            if (v == null || v.progressSec <= 1) continue;
+            Record prev = findVideo(v);
+            long cloudTsMs = v.viewedAt > 0 ? (v.viewedAt * 1000L) : 0L;
+            if (prev != null && prev.positionMs >= 1000L) {
+                if (cloudTsMs <= 0L || prev.updatedAtMs >= cloudTsMs - 5000L) {
+                    continue;
+                }
+            }
+            long posMs = v.progressSec * 1000L;
+            long durMs = v.durationSec > 0 ? v.durationSec * 1000L : 0L;
+            boolean fin = durMs > 12_000L && posMs >= durMs - 2500L;
+            if (fin) continue;
+            Record r = buildRecord(v, v.cid, v.lastPartIndex, "", posMs, durMs, false);
+            if (cloudTsMs > 0) r.updatedAtMs = cloudTsMs;
+            indexRecord(r, false);
+            newestCandidate = r;
+        }
+        if (sessionLast == null && newestCandidate != null) {
+            sessionLast = newestCandidate;
         }
     }
 

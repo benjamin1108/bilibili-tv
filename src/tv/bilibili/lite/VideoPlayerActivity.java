@@ -194,6 +194,7 @@ public final class VideoPlayerActivity extends Activity {
     private boolean osdVisible;
     private boolean pausedByUser;
     private VideoItem mediaBoundVideo;
+    private int mediaBoundGeneration = -1;
     private boolean mediaReadyForSave;
     private int playGeneration;
     private long lastDiskSaveSec = -1L;
@@ -201,6 +202,7 @@ public final class VideoPlayerActivity extends Activity {
 
     // DASH 起播二次精准续播校验
     private long pendingResumeSeekMs = 0L;
+    private int pendingResumeAttempts = 0;
     private boolean resumeToastShown = false;
 
     // 累加防抖快进退状态
@@ -717,6 +719,7 @@ public final class VideoPlayerActivity extends Activity {
                 coverMask.setVisibility(View.GONE);
                 bufferingSpinner.setVisibility(View.GONE);
                 mediaReadyForSave = true;
+                enforcePendingResumeSeek();
                 if (candidateIdx < candidates.size()) {
                     PlayRoute.reward(candidates.get(candidateIdx).videoUrl);
                 }
@@ -772,24 +775,40 @@ public final class VideoPlayerActivity extends Activity {
 
     /**
      * 关键修复：DASH 分离流 (MergingMediaSource + ProgressiveMediaSource) 在解析 fMP4 sidx 索引前
-     * isSeekable=false，可能导致初始 startPosMs 被重置为 0。在 STATE_READY 时进行二次校验补偿。
+     * isSeekable=false 或 duration 未就绪，可能导致初始 startPosMs 被重置为 0。
+     * 持续在 STATE_READY / 首帧 / 心跳中校验，直到真实播放游标抵达目标续播位才解除保护锁！
      */
     private void enforcePendingResumeSeek() {
         if (player == null || pendingResumeSeekMs < 1000L) return;
         long target = pendingResumeSeekMs;
         long dur = player.getDuration();
-        pendingResumeSeekMs = 0L;
         if (dur > 10_000L && target >= dur - 2500L) {
+            pendingResumeSeekMs = 0L;
+            pendingResumeAttempts = 0;
             return;
         }
         long cur = Math.max(0L, player.getCurrentPosition());
-        if (Math.abs(cur - target) > 1600L) {
+        if (Math.abs(cur - target) <= 2500L) {
+            pendingResumeSeekMs = 0L;
+            pendingResumeAttempts = 0;
+            if (!resumeToastShown) {
+                resumeToastShown = true;
+                Ui.notice(root, "已自动续播至 " + VideoItem.formatSeconds(target / 1000L));
+            }
+            return;
+        }
+        pendingResumeAttempts++;
+        if (dur > 0 || player.isCurrentMediaItemSeekable() || pendingResumeAttempts >= 3) {
             player.seekTo(target);
             danmakuView.onPlayerSeek(target);
+            if (!resumeToastShown) {
+                resumeToastShown = true;
+                Ui.notice(root, "已自动续播至 " + VideoItem.formatSeconds(target / 1000L));
+            }
         }
-        if (!resumeToastShown) {
-            resumeToastShown = true;
-            Ui.notice(root, "已自动续播至 " + VideoItem.formatSeconds(target / 1000L));
+        if (pendingResumeAttempts >= 10) {
+            pendingResumeSeekMs = 0L;
+            pendingResumeAttempts = 0;
         }
     }
 
@@ -812,9 +831,11 @@ public final class VideoPlayerActivity extends Activity {
 
     private void startVideoAt(int index) {
         if (index < 0 || index >= playlist.size()) return;
+        if (pendingScrubTargetMs >= 0L) commitAccumulatedScrub();
         saveWatchProgress(true);
         mediaReadyForSave = false;
         mediaBoundVideo = null;
+        mediaBoundGeneration = -1;
 
         final int gen = ++playGeneration;
         hideOsd();
@@ -826,8 +847,10 @@ public final class VideoPlayerActivity extends Activity {
         pausedByUser = false;
         pendingScrubTargetMs = -1L;
         pendingResumeSeekMs = 0L;
+        pendingResumeAttempts = 0;
         resumeToastShown = false;
         interestRecordedForCurrent = false;
+        lastDiskSaveSec = -1L;
         relatedList.clear();
 
         // 距离队列末尾不足 5 条时，后台提前静默续接当前频道/破圈混合推荐流，保证按 ↓ 永远秒切不断流！
@@ -868,9 +891,24 @@ public final class VideoPlayerActivity extends Activity {
             if (isFinishing() || gen != playGeneration) return;
             if (detail != null) {
                 long keepProgress = currentVideo.progressSec;
+                String keepBadge = currentVideo.badge;
+                boolean keepPgc = currentVideo.isPgc;
+                long keepEp = currentVideo.epId;
+                long keepSeason = currentVideo.seasonId;
+
                 currentVideo = detail;
                 if (keepProgress > 0 && currentVideo.progressSec <= 0) currentVideo.progressSec = keepProgress;
+                if ((currentVideo.badge == null || currentVideo.badge.isEmpty()) && keepBadge != null) {
+                    currentVideo.badge = keepBadge;
+                }
+                if (keepPgc) currentVideo.isPgc = true;
+                if (keepEp > 0 && currentVideo.epId <= 0) currentVideo.epId = keepEp;
+                if (keepSeason > 0 && currentVideo.seasonId <= 0) currentVideo.seasonId = keepSeason;
                 playlist.set(playlistIndex, currentVideo);
+                // 关键修复：fastStartCid 并行起播时 mediaBoundVideo 指向列表旧对象，详情返回替换 currentVideo 时必须同步重绑引用！
+                if (mediaBoundGeneration == gen) {
+                    mediaBoundVideo = currentVideo;
+                }
 
                 PlaybackMemory.Record rec = PlaybackMemory.findVideo(currentVideo);
                 if (rec != null && rec.cid > 0 && currentVideo.pages.size() > 1) {
@@ -920,9 +958,11 @@ public final class VideoPlayerActivity extends Activity {
 
     private void switchPartCid(int partIndex) {
         if (currentVideo == null || partIndex < 0 || partIndex >= currentVideo.pages.size()) return;
+        if (pendingScrubTargetMs >= 0L) commitAccumulatedScrub();
         saveWatchProgress(true);
         mediaReadyForSave = false;
         mediaBoundVideo = null;
+        mediaBoundGeneration = -1;
         final int gen = ++playGeneration;
         player.stop();
         player.clearMediaItems();
@@ -930,7 +970,9 @@ public final class VideoPlayerActivity extends Activity {
         activeCid = currentVideo.pages.get(partIndex).cid;
         pausedByUser = false;
         pendingResumeSeekMs = 0L;
+        pendingResumeAttempts = 0;
         resumeToastShown = false;
+        lastDiskSaveSec = -1L;
         danmakuView.clearScreenItems();
         bufferingSpinner.setVisibility(View.VISIBLE);
         updateMetaUi();
@@ -1110,6 +1152,7 @@ public final class VideoPlayerActivity extends Activity {
     private void loadStreamAndDanmaku(final int gen, final VideoItem video, final long cid) {
         final long startPosMs = Math.max(0L, PlaybackMemory.getResumeMs(video, cid));
         pendingResumeSeekMs = startPosMs;
+        pendingResumeAttempts = 0;
 
         topDanmakuBadge.setText("弹幕加载中…");
         activeTimeline = App.get().api().danmaku().bootstrap(
@@ -1181,6 +1224,7 @@ public final class VideoPlayerActivity extends Activity {
 
         player.setMediaSource(source, Math.max(0L, startPosMs));
         mediaBoundVideo = currentVideo;
+        mediaBoundGeneration = playGeneration;
         player.setPlaybackParameters(new PlaybackParameters(normalSpeed));
         player.prepare();
         player.setPlayWhenReady(!pausedByUser);
@@ -1318,6 +1362,10 @@ public final class VideoPlayerActivity extends Activity {
             RecommendMixer.recordUserWatched(currentVideo);
         }
 
+        if (pendingResumeSeekMs >= 1000L && player.getPlaybackState() == Player.STATE_READY) {
+            enforcePendingResumeSeek();
+        }
+
         // 每 2 秒高频写入内存级 PlaybackMemory（0 开销，确保单次冷启动内随时秒退都有精确记忆）
         if (watchdogTicks % 4 == 0 && player.getPlaybackState() == Player.STATE_READY) {
             saveMemorySnapshotOnly();
@@ -1331,10 +1379,27 @@ public final class VideoPlayerActivity extends Activity {
         }
     }
 
+    private boolean isCurrentMediaBound() {
+        if (player == null || currentVideo == null || mediaBoundVideo == null) return false;
+        if (mediaBoundGeneration != playGeneration) return false;
+        if (mediaBoundVideo == currentVideo) return true;
+        String a = mediaBoundVideo.canonicalId();
+        String b = currentVideo.canonicalId();
+        if (!a.isEmpty() && a.equals(b)) return true;
+        return mediaBoundVideo.aid > 0 && mediaBoundVideo.aid == currentVideo.aid;
+    }
+
     private void saveMemorySnapshotOnly() {
-        if (player == null || currentVideo == null || !mediaReadyForSave || mediaBoundVideo != currentVideo) return;
+        if (!mediaReadyForSave || !isCurrentMediaBound()) return;
         if (player.getPlaybackState() == Player.STATE_IDLE) return;
-        long pos = Math.max(0L, player.getCurrentPosition());
+        long pos = pendingScrubTargetMs >= 1000L
+                ? pendingScrubTargetMs
+                : Math.max(0L, player.getCurrentPosition());
+        // 保护锁：若尚处于起播 DASH 续播 Seek 途中，绝不用 00:00~00:04 的初始缓冲位覆盖既有续播记忆！
+        if (pendingResumeSeekMs >= 1000L && pendingScrubTargetMs < 0L
+                && pos < 5000L && Math.abs(pos - pendingResumeSeekMs) > 3000L) {
+            return;
+        }
         long dur = Math.max(0L, player.getDuration());
         if (pos < 1000L) return;
         String partTitle = (currentVideo.pages.size() > 1 && activePartIndex < currentVideo.pages.size())
@@ -1342,13 +1407,27 @@ public final class VideoPlayerActivity extends Activity {
         currentVideo.progressSec = pos / 1000L;
         currentVideo.lastPartIndex = activePartIndex;
         currentVideo.partCount = currentVideo.pages.size();
+        if (activeCid > 0) currentVideo.cid = activeCid;
         PlaybackMemory.save(currentVideo, activeCid, activePartIndex, partTitle, pos, dur);
     }
 
     private void saveWatchProgress(boolean persistDisk) {
-        if (player == null || currentVideo == null || !mediaReadyForSave || mediaBoundVideo != currentVideo) return;
-        long pos = Math.max(0L, player.getCurrentPosition());
+        if (!mediaReadyForSave || !isCurrentMediaBound()) return;
+        long pos = pendingScrubTargetMs >= 1000L
+                ? pendingScrubTargetMs
+                : Math.max(0L, player.getCurrentPosition());
+        saveWatchProgressAt(pos, persistDisk, false);
+    }
+
+    private void saveWatchProgressAt(long pos, boolean persistDisk, boolean forceDuringSeek) {
+        if (player == null || currentVideo == null) return;
+        if (!forceDuringSeek && (!mediaReadyForSave || !isCurrentMediaBound())) return;
+        if (pendingResumeSeekMs >= 1000L && !forceDuringSeek
+                && pos < 5000L && Math.abs(pos - pendingResumeSeekMs) > 3000L) {
+            return;
+        }
         long dur = Math.max(0L, player.getDuration());
+        if (dur <= 0 && currentVideo.durationSec > 0) dur = currentVideo.durationSec * 1000L;
         if (pos < 1000L) return;
 
         String partTitle = (currentVideo.pages.size() > 1 && activePartIndex < currentVideo.pages.size())
@@ -1381,10 +1460,11 @@ public final class VideoPlayerActivity extends Activity {
         long target = Math.max(0L, cur + deltaMs);
         if (dur > 0) target = Math.min(dur - 500L, target);
         pendingResumeSeekMs = 0L;
+        pendingResumeAttempts = 0;
         player.seekTo(target);
         danmakuView.onPlayerSeek(target);
         seekLine.update(target, player.getBufferedPosition(), dur);
-        saveMemorySnapshotOnly();
+        saveWatchProgressAt(target, false, true);
     }
 
     /** 沉浸态累加防抖快进退：连续点按左右键时 0ms 推进浮层游标，松手 170ms 后一次性精准 Seek，彻底消除连按卡顿。 */
@@ -1423,9 +1503,10 @@ public final class VideoPlayerActivity extends Activity {
         pendingScrubTargetMs = -1L;
         pendingScrubOriginMs = -1L;
         pendingResumeSeekMs = 0L;
+        pendingResumeAttempts = 0;
         player.seekTo(target);
         danmakuView.onPlayerSeek(target);
-        saveWatchProgress(true);
+        saveWatchProgressAt(target, true, true);
     }
 
     private void activateTempSpeedBoost() {
@@ -1802,6 +1883,7 @@ public final class VideoPlayerActivity extends Activity {
                             player.setPlayWhenReady(true);
                         }
                     } else {
+                        if (pendingScrubTargetMs >= 0L) commitAccumulatedScrub();
                         saveWatchProgress(true);
                         finish();
                     }

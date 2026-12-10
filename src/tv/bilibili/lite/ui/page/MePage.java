@@ -449,6 +449,7 @@ public final class MePage extends ShellPage {
                 if (!merged.containsKey(v.canonicalId())) merged.put(v.canonicalId(), v);
             }
             if (cloud != null) {
+                PlaybackMemory.hydrateFromCloudHistory(cloud);
                 for (VideoItem cv : cloud) {
                     if (!merged.containsKey(cv.canonicalId())) merged.put(cv.canonicalId(), cv);
                 }
@@ -722,7 +723,7 @@ public final class MePage extends ShellPage {
         }));
 
         items.add(new BentoItem("清理磁盘缓存", "释放图片与视频空间",
-                "哔哩哔哩 TV v1.2.0 · 全架构纯净包", card -> {
+                "哔哩哔哩 TV v1.2.1 · 全架构纯净包", card -> {
             Images.clear();
             VideoCache.clearCache(c);
             if (host != null) host.notice("图片与视频缓存已清理完毕");

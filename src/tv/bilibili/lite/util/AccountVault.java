@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import tv.bilibili.lite.App;
 import tv.bilibili.lite.model.UserProfile;
 import tv.bilibili.lite.net.BiliApi;
 import tv.bilibili.lite.net.CookieStore;
@@ -227,6 +228,7 @@ public final class AccountVault {
         activeId = rec.id;
         saveLocked();
         if (store != null) PlaybackMemory.hydrateFromHistory(store.localHistory());
+        if (App.get() != null) App.get().syncCloudHistoryToMemoryAsync();
         Diag.i("account", "committed account id=" + rec.id + " name=" + rec.displayName());
         return AccountRecord.fromJson(rec.toJson());
     }
@@ -242,6 +244,7 @@ public final class AccountVault {
         api.restoreAccountSnapshot(target.snapshot);
         PlaybackMemory.clearAll();
         if (store != null) PlaybackMemory.hydrateFromHistory(store.localHistory());
+        if (App.get() != null) App.get().syncCloudHistoryToMemoryAsync();
         Diag.i("account", "switched to account id=" + target.id + " name=" + target.displayName());
         return api.loggedIn();
     }
