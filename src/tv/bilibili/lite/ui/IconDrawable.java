@@ -64,6 +64,12 @@ public final class IconDrawable extends Drawable {
         path.reset();
 
         switch (type) {
+            case IconView.BACKSPACE:
+                path.moveTo(2, 12); path.lineTo(8, 5); path.lineTo(22, 5);
+                path.lineTo(22, 19); path.lineTo(8, 19); path.close();
+                path.moveTo(11, 9); path.lineTo(17, 15);
+                path.moveTo(11, 15); path.lineTo(17, 9);
+                break;
             case IconView.HOME:
                 path.moveTo(3.5f, 10.5f); path.lineTo(12f, 3.8f); path.lineTo(20.5f, 10.5f);
                 path.lineTo(20.5f, 19.5f); path.lineTo(14.5f, 19.5f); path.lineTo(14.5f, 14.5f);

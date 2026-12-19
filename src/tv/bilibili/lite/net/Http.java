@@ -54,6 +54,17 @@ public final class Http {
 
     public static Resp request(String method, String url, Map<String, String> headers, byte[] body,
                                CookieStore cookies, boolean follow, boolean binary) throws IOException {
+        return request(method, url, headers, body, cookies, follow, binary, 8000, 14000);
+    }
+
+    /** 高频联想使用匿名短请求，不携带账号 Cookie，也不跟随重定向。 */
+    static Resp getAnonymous(String url, int connectMs, int readMs) throws IOException {
+        return request("GET", url, null, null, null, false, false, connectMs, readMs);
+    }
+
+    private static Resp request(String method, String url, Map<String, String> headers, byte[] body,
+                                CookieStore cookies, boolean follow, boolean binary,
+                                int connectMs, int readMs) throws IOException {
         String currentUrl = url;
         String currentMethod = method;
         byte[] currentBody = body;
@@ -63,8 +74,8 @@ public final class Http {
         for (int hop = 0; ; hop++) {
             HttpURLConnection c = (HttpURLConnection) new URL(currentUrl).openConnection();
             c.setRequestMethod(currentMethod);
-            c.setConnectTimeout(8000);
-            c.setReadTimeout(14000);
+            c.setConnectTimeout(connectMs);
+            c.setReadTimeout(readMs);
             c.setInstanceFollowRedirects(follow && !manualFollow);
             c.setRequestProperty("User-Agent", UA);
             c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");

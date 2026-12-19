@@ -1,6 +1,7 @@
 package tv.bilibili.lite;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
@@ -10,6 +11,7 @@ import android.view.FocusFinder;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -29,6 +31,7 @@ import tv.bilibili.lite.ui.page.PgcPage;
 import tv.bilibili.lite.ui.page.SearchPage;
 import tv.bilibili.lite.ui.page.ShellHost;
 import tv.bilibili.lite.ui.page.ShellPage;
+import tv.bilibili.lite.ui.widget.ShareDialog;
 import tv.bilibili.lite.util.AccountVault;
 import tv.bilibili.lite.util.Async;
 import tv.bilibili.lite.util.Images;
@@ -42,7 +45,7 @@ import tv.bilibili.lite.util.Theme;
  * - 极简固定顶栏（左品牌标 · 中七大频道无抖动防抖切换 · 右本次会话「继续播放」胶囊 + 账号胶囊）；
  * - 频道焦点横扫 0ms 高亮响应 + 100ms 页面延迟挂载，彻底消除顶栏连续按左右键卡顿。
  */
-public final class MainActivity extends Activity implements ShellHost {
+public final class MainActivity extends Activity implements ShellHost, ShareHub.Listener {
     private static final int TOP_BAR_H_DP = 54;
     private static final String[] TAB_NAMES = {"推荐", "热门", "番剧", "直播", "动态", "搜索", "我的"};
     private static final int TAB_HOME = 0, TAB_HOT = 1, TAB_PGC = 2,
@@ -65,15 +68,21 @@ public final class MainActivity extends Activity implements ShellHost {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int selected = TAB_HOME;
+    private int tabGeneration;
+    private boolean resumed;
+    private Dialog phoneHelper;
     private int pendingHoverTab = -1;
     private final Runnable commitHoverTabTask = () -> {
-        if (pendingHoverTab >= 0 && pendingHoverTab != selected && !isFinishing()) {
+        if (pendingHoverTab >= 0 && pendingHoverTab != selected && !isFinishing()
+                && tabViews[pendingHoverTab].hasFocus()) {
             selectTab(pendingHoverTab, false);
         }
         pendingHoverTab = -1;
     };
 
     private boolean backDown;
+    private boolean backLong;
+    private int backTabGeneration;
     private long lastBackPressMs;
 
     @Override
@@ -99,8 +108,6 @@ public final class MainActivity extends Activity implements ShellHost {
                 Ui.forceFocus(tabViews[selected]);
             }
         });
-
-        bindLanShareHub();
     }
 
     @Override
@@ -114,11 +121,22 @@ public final class MainActivity extends Activity implements ShellHost {
         if (getCurrentFocus() == null && tabViews[selected] != null) {
             Ui.forceFocus(tabViews[selected]);
         }
-        bindLanShareHub();
+        resumed = true;
+        ShareHub hub = ShareHub.get();
+        if (hub != null) hub.setListener(this);
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        ShareHub hub = ShareHub.get();
+        if (hub != null) hub.clearListener(this);
+        dismissPhoneHelper();
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
@@ -137,47 +155,72 @@ public final class MainActivity extends Activity implements ShellHost {
         super.onSaveInstanceState(outState);
     }
 
-    private void bindLanShareHub() {
+    @Override
+    public void openPhoneHelper(boolean search) {
         ShareHub hub = ShareHub.get();
-        if (hub == null) return;
-        hub.setListener(new ShareHub.Listener() {
-            @Override
-            public void onSearchKeyword(String keyword) {
-                if (isFinishing() || isDestroyed()) return;
-                selectTab(TAB_SEARCH, true);
-                if (pages[TAB_SEARCH] instanceof SearchPage) {
-                    ((SearchPage) pages[TAB_SEARCH]).triggerExternalSearch(keyword);
-                }
-                notice("已收到手机搜索：「" + keyword + "」");
-            }
+        if (hub == null || !hub.isReady()) {
+            notice("手机助手尚未连接，请稍后再试");
+            return;
+        }
+        if ("127.0.0.1".equals(ShareHub.lanIp())) {
+            notice("请先将电视和手机连接到同一 Wi-Fi");
+            return;
+        }
+        dismissPhoneHelper();
+        String url = search ? hub.searchUrl() : hub.homeUrl();
+        phoneHelper = ShareDialog.show(this, search
+                ? "手机连接同一 Wi-Fi，扫码搜索。发送后可继续在手机上换词。"
+                : "手机连接同一 Wi-Fi，扫码粘贴 B 站分享链接即可投送。", url, url);
+        if (phoneHelper != null) {
+            phoneHelper.setOnDismissListener(d -> { if (phoneHelper == d) phoneHelper = null; });
+        }
+    }
 
-            @Override
-            public void onPlayTarget(Store.ShareEntry entry) {
-                if (isFinishing() || isDestroyed() || entry == null) return;
-                notice("已收到手机投送：" + entry.id);
-                if ("live".equals(entry.targetType)) {
-                    try {
-                        LiveRoom r = new LiveRoom();
-                        r.roomId = Long.parseLong(entry.id);
-                        r.title = entry.title;
-                        LivePlayerActivity.openSingle(MainActivity.this, r);
-                    } catch (Exception ignored) {}
-                } else if ("pgc_ss".equals(entry.targetType)) {
-                    try { PgcDetailActivity.open(MainActivity.this, Long.parseLong(entry.id), 0L, entry.title); } catch (Exception ignored) {}
-                } else if ("pgc_ep".equals(entry.targetType)) {
-                    try { PgcDetailActivity.open(MainActivity.this, 0L, Long.parseLong(entry.id), entry.title); } catch (Exception ignored) {}
-                } else {
-                    VideoItem v = new VideoItem();
-                    if ("av".equals(entry.targetType)) {
-                        try { v.aid = Long.parseLong(entry.id); } catch (Exception ignored) {}
-                    } else {
-                        v.bvid = entry.id;
-                    }
-                    v.title = entry.title;
-                    VideoPlayerActivity.openSingle(MainActivity.this, v);
-                }
+    private void dismissPhoneHelper() {
+        if (phoneHelper != null) phoneHelper.dismiss();
+        phoneHelper = null;
+    }
+
+    @Override
+    public boolean canSearch() {
+        return resumed && !isFinishing() && !isDestroyed()
+                && (hasWindowFocus() || (phoneHelper != null && phoneHelper.isShowing()));
+    }
+
+    @Override
+    public void onSearchKeyword(String keyword) {
+        if (!canSearch()) return;
+        dismissPhoneHelper();
+        // 搜索页自己决定新结果的焦点，不能再异步恢复上一次选中的卡片。
+        selectTab(TAB_SEARCH, false);
+        ((SearchPage) pages[TAB_SEARCH]).triggerExternalSearch(keyword);
+    }
+
+    @Override
+    public void onPlayTarget(Store.ShareEntry entry) {
+        if (isFinishing() || isDestroyed() || entry == null) return;
+        dismissPhoneHelper();
+        notice("已收到手机投送：" + entry.id);
+        try {
+            if ("live".equals(entry.targetType)) {
+                LiveRoom r = new LiveRoom();
+                r.roomId = Long.parseLong(entry.id);
+                r.title = entry.title;
+                LivePlayerActivity.openSingle(this, r);
+            } else if ("pgc_ss".equals(entry.targetType)) {
+                PgcDetailActivity.open(this, Long.parseLong(entry.id), 0L, entry.title);
+            } else if ("pgc_ep".equals(entry.targetType)) {
+                PgcDetailActivity.open(this, 0L, Long.parseLong(entry.id), entry.title);
+            } else {
+                VideoItem v = new VideoItem();
+                if ("av".equals(entry.targetType)) v.aid = Long.parseLong(entry.id);
+                else v.bvid = entry.id;
+                v.title = entry.title;
+                VideoPlayerActivity.openSingle(this, v);
             }
-        });
+        } catch (NumberFormatException e) {
+            notice("投送的编号无效，请检查链接");
+        }
     }
 
     private void buildShell() {
@@ -233,7 +276,9 @@ public final class MainActivity extends Activity implements ShellHost {
             tab.setOnClickListener(v -> {
                 handler.removeCallbacks(commitHoverTabTask);
                 pendingHoverTab = -1;
-                if (selected == idx && pages[idx] != null) {
+                if (idx == TAB_SEARCH && selected == idx) {
+                    enterCurrentPage();
+                } else if (selected == idx && pages[idx] != null) {
                     pages[idx].refresh();
                     notice("已刷新「" + TAB_NAMES[idx] + "」");
                 } else {
@@ -429,6 +474,9 @@ public final class MainActivity extends Activity implements ShellHost {
 
     private void selectTab(int index, boolean focusIntoContent) {
         if (index < 0 || index >= TAB_NAMES.length) return;
+        handler.removeCallbacks(commitHoverTabTask);
+        pendingHoverTab = -1;
+        tabGeneration++;
         selected = index;
         ShellPage target = ensurePage(index);
         for (int i = 0; i < pages.length; i++) {
@@ -448,9 +496,11 @@ public final class MainActivity extends Activity implements ShellHost {
 
     private void enterCurrentPage() {
         final int idx = selected;
+        final int generation = tabGeneration;
         final ShellPage page = pages[idx];
         if (page == null) return;
         page.post(() -> {
+            if (generation != tabGeneration || !page.isShown()) return;
             View prev = lastContentFocus[idx];
             if (prev != null && prev.isShown() && prev.isFocusable()
                     && isDescendantOf(page, prev) && Ui.forceFocus(prev)) {
@@ -556,13 +606,20 @@ public final class MainActivity extends Activity implements ShellHost {
         }
         if (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_ESCAPE || key == KeyEvent.KEYCODE_BUTTON_B) {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                if (event.getRepeatCount() == 0) backDown = true;
+                if (event.getRepeatCount() == 0) {
+                    backDown = true;
+                    backLong = false;
+                    backTabGeneration = tabGeneration;
+                } else if (event.isLongPress()) {
+                    backLong = true;
+                }
                 return true;
             }
             if (event.getAction() == KeyEvent.ACTION_UP) {
-                boolean fire = backDown && !event.isCanceled();
+                boolean fire = backDown && !event.isCanceled() && backTabGeneration == tabGeneration;
                 backDown = false;
-                if (fire) handleBack();
+                if (fire) handleBack(key == KeyEvent.KEYCODE_BACK && !backLong
+                        && event.getEventTime() - event.getDownTime() < ViewConfiguration.getLongPressTimeout());
                 return true;
             }
             return true;
@@ -570,9 +627,9 @@ public final class MainActivity extends Activity implements ShellHost {
         return super.dispatchKeyEvent(event);
     }
 
-    private void handleBack() {
+    private void handleBack(boolean allowDelete) {
         if (selected == TAB_SEARCH && pages[TAB_SEARCH] instanceof SearchPage) {
-            if (((SearchPage) pages[TAB_SEARCH]).handleBack()) return;
+            if (((SearchPage) pages[TAB_SEARCH]).handleBack(allowDelete)) return;
         }
         View cur = activeFocus();
         if (cur != null && isDescendantOf(pageHost, cur)) {

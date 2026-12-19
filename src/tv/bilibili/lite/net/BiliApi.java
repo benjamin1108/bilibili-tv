@@ -15,6 +15,7 @@ import tv.bilibili.lite.util.PlayRoute;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -29,6 +30,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 直连 B 站 Web 端全量接口客户端（100% 同步网页版内容库，不受 OTT 牌照阉割限制）。
  */
 public final class BiliApi {
+    public static final int MAX_SEARCH_LENGTH = 100;
+    private static final String[] SUGGESTION_FIELDS = {"term", "value", "name"};
+
     public static final class QrSession {
         public String url = "";
         public String qrcodeKey = "";
@@ -680,7 +684,55 @@ public final class BiliApi {
         return page;
     }
 
-    // ------------------------------------------------------------------ 7. 全站搜索（热搜词 + 视频 / 番剧 / 直播 / UP主）
+    // ------------------------------------------------------------------ 7. 全站搜索（联想 / 热搜词 + 视频 / 番剧 / 直播 / UP主）
+    /** 仅在后台线程调用。联想不可用时由输入页保留本地候选，仍可提交原词。 */
+    public List<String> searchSuggestions(String keyword) {
+        String query = keyword == null ? "" : keyword.trim();
+        if (query.isEmpty() || query.length() > MAX_SEARCH_LENGTH || query.contains("://")) {
+            return Collections.emptyList();
+        }
+        String url = "https://s.search.bilibili.com/main/suggest?term=" + Http.enc(query)
+                + "&main_ver=v1&highlight=0&func=suggest&suggest_type=accurate&sub_type=tag";
+        try {
+            Http.Resp response = Http.getAnonymous(url, 1500, 1800);
+            if (response.status == 200) return parseSuggestions(new JSONObject(response.text), query);
+        } catch (Exception ignored) {
+            // 联想请求不重试，避免慢请求挤占正式搜索。
+        }
+        return Collections.emptyList();
+    }
+
+    static List<String> parseSuggestions(JSONObject root, String query) {
+        if (root.optInt("code", -1) != 0) return Collections.emptyList();
+        JSONObject result = root.optJSONObject("result");
+        JSONArray tags = result == null ? root.optJSONArray("result") : result.optJSONArray("tag");
+        if (tags == null) return Collections.emptyList();
+
+        List<String> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        seen.add(query.toLowerCase(Locale.ROOT));
+        for (int i = 0; i < tags.length() && out.size() < 10; i++) {
+            Object item = tags.opt(i);
+            String word = item instanceof String ? (String) item : "";
+            if (item instanceof JSONObject) {
+                JSONObject tag = (JSONObject) item;
+                // name 可能带 <em> 高亮，优先采用真实搜索词。
+                for (String key : SUGGESTION_FIELDS) {
+                    Object value = tag.opt(key);
+                    if (value instanceof String && !((String) value).trim().isEmpty()) {
+                        word = (String) value;
+                        break;
+                    }
+                }
+            }
+            word = VideoItem.stripHtmlTags(word);
+            if (!word.isEmpty() && word.length() <= MAX_SEARCH_LENGTH && seen.add(word.toLowerCase(Locale.ROOT))) {
+                out.add(word);
+            }
+        }
+        return out;
+    }
+
     public List<String> hotSearchKeywords() {
         List<String> out = new ArrayList<>();
         try {
@@ -721,7 +773,6 @@ public final class BiliApi {
     public List<VideoItem> searchVideos(String keyword, int page) throws Exception {
         JSONArray arr = rawSearchType("video", keyword, page);
         List<VideoItem> out = new ArrayList<>();
-        if (arr == null) return out;
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
@@ -745,10 +796,16 @@ public final class BiliApi {
 
     public List<PgcSeason> searchPgc(String keyword, int page) throws Exception {
         List<PgcSeason> out = new ArrayList<>();
+        Exception failure = null;
         for (String st : new String[]{"media_bangumi", "media_ft"}) {
             if (page > 1 && "media_ft".equals(st)) continue;
-            JSONArray arr = rawSearchType(st, keyword, page);
-            if (arr == null) continue;
+            JSONArray arr;
+            try {
+                arr = rawSearchType(st, keyword, page);
+            } catch (Exception error) {
+                failure = error;
+                continue;
+            }
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) continue;
@@ -766,20 +823,14 @@ public final class BiliApi {
                 if (s.seasonId > 0) out.add(s);
             }
         }
+        // 一个分类出错时仍展示另一个分类已有的结果。
+        if (out.isEmpty() && failure != null) throw failure;
         return out;
     }
 
     public List<LiveRoom> searchLive(String keyword, int page) throws Exception {
-        Map<String, String> p = Http.map(
-                "search_type", "live_room",
-                "keyword", keyword,
-                "page", String.valueOf(Math.max(1, page)));
-        String base = "https://api.bilibili.com/x/web-interface/wbi/search/type";
-        JSONObject root = getJsonWithWbiRetry(base + "?" + wbi.signQuery(p), p, base);
-        JSONObject d = root.optJSONObject("data");
-        JSONArray arr = d == null ? null : d.optJSONArray("result");
+        JSONArray arr = rawSearchType("live_room", keyword, page);
         List<LiveRoom> out = new ArrayList<>();
-        if (arr == null) return out;
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
@@ -800,7 +851,6 @@ public final class BiliApi {
     public List<UserProfile> searchUsers(String keyword, int page) throws Exception {
         JSONArray arr = rawSearchType("bili_user", keyword, page);
         List<UserProfile> out = new ArrayList<>();
-        if (arr == null) return out;
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
@@ -825,8 +875,22 @@ public final class BiliApi {
         p.put("page_size", "24");
         String base = "https://api.bilibili.com/x/web-interface/wbi/search/type";
         JSONObject root = getJsonWithWbiRetry(base + "?" + wbi.signQuery(p), p, base);
-        JSONObject d = root.optJSONObject("data");
-        return d == null ? null : d.optJSONArray("result");
+        return parseSearchResults(root);
+    }
+
+    static JSONArray parseSearchResults(JSONObject root) {
+        int code = root.optInt("code", -1);
+        if (code != 0) throw new IllegalStateException("搜索请求失败（" + code + "）");
+        JSONObject data = root.optJSONObject("data");
+        if (data == null) throw new IllegalStateException("搜索响应缺少数据");
+        JSONArray result = data.optJSONArray("result");
+        if (result != null) return result;
+        // 部分分类零命中时会省略 result，最后一页之后也可能只有分页信息。
+        if (data.isNull("result") && (data.has("result") || data.optInt("numResults", -1) == 0
+                || data.optInt("page", 0) > data.optInt("numPages", Integer.MAX_VALUE))) {
+            return new JSONArray();
+        }
+        throw new IllegalStateException("搜索结果格式异常");
     }
 
     // ------------------------------------------------------------------ 8. 视频详情、选流(DASH)、评论与三连互动

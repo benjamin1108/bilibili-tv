@@ -16,6 +16,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -51,6 +52,7 @@ import java.time.Duration;
 import java.util.List;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -236,6 +238,49 @@ public class BiliTvEmulatorTest {
         saveScreenshot(act.getWindow().getDecorView(), "06_tv_search_results.png");
 
         ctrl.pause().stop().destroy();
+    }
+
+    @Test
+    public void test03b_remoteEditingDeletesInPlaceAndKeepsBackNavigation() {
+        ActivityController<MainActivity> ctrl = Robolectric.buildActivity(MainActivity.class).setup();
+        try {
+            ctrl.windowFocusChanged(true);
+            MainActivity act = ctrl.get();
+            setTouchMode(false, act);
+            layoutActivity(act);
+            for (int i = 0; i < 5; i++) sendKey(act, KeyEvent.KEYCODE_DPAD_RIGHT);
+            sendKey(act, KeyEvent.KEYCODE_DPAD_DOWN);
+            assertEquals("A", ((TextView) act.getCurrentFocus()).getText().toString());
+            EditText input = findViewOfType(act.getWindow().getDecorView(), EditText.class);
+            for (int i = 0; i < 3; i++) sendKey(act, KeyEvent.KEYCODE_DPAD_DOWN);
+            sendKey(act, KeyEvent.KEYCODE_DPAD_CENTER);
+            sendKey(act, KeyEvent.KEYCODE_DPAD_RIGHT);
+            sendKey(act, KeyEvent.KEYCODE_DPAD_CENTER);
+            sendKey(act, KeyEvent.KEYCODE_DPAD_CENTER);
+            assertEquals("STT", input.getText().toString());
+            sendKey(act, KeyEvent.KEYCODE_BACK);
+            assertEquals("ST", input.getText().toString());
+            View letter = act.getCurrentFocus();
+            assertEquals("T", ((TextView) letter).getText().toString());
+            long down = SystemClock.uptimeMillis();
+            int ok = KeyEvent.KEYCODE_DPAD_CENTER;
+            act.dispatchKeyEvent(new KeyEvent(down, down, KeyEvent.ACTION_DOWN, ok, 0));
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(800));
+            act.dispatchKeyEvent(new KeyEvent(down, down + 800, KeyEvent.ACTION_UP, ok, 0));
+            assertFalse(letter.hasFocus());
+            sendKey(act, KeyEvent.KEYCODE_BACK);
+            assertTrue(letter.hasFocus());
+            assertEquals("ST", input.getText().toString());
+            // 返回时仍有网络请求在途。回到键盘后输入的字母不能覆盖彼此。
+            act.onSearchKeyword("三体");
+            sendKey(act, KeyEvent.KEYCODE_BACK);
+            sendKey(act, KeyEvent.KEYCODE_DPAD_CENTER);
+            sendKey(act, KeyEvent.KEYCODE_DPAD_RIGHT);
+            sendKey(act, KeyEvent.KEYCODE_DPAD_CENTER);
+            assertEquals("AB", input.getText().toString());
+        } finally {
+            ctrl.pause().stop().destroy();
+        }
     }
 
     @Test
@@ -430,7 +475,19 @@ public class BiliTvEmulatorTest {
 
     private static void sendKey(Activity act, int keyCode) {
         long now = SystemClock.uptimeMillis();
-        act.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
+        boolean handled = act.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
+        // 直接派发到 Activity 会跳过 ViewRootImpl 对未消费方向键的默认焦点移动。
+        View current = act.getCurrentFocus();
+        if (!handled && current != null) {
+            int direction = keyCode == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP
+                    : keyCode == KeyEvent.KEYCODE_DPAD_DOWN ? View.FOCUS_DOWN
+                    : keyCode == KeyEvent.KEYCODE_DPAD_LEFT ? View.FOCUS_LEFT
+                    : keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ? View.FOCUS_RIGHT : 0;
+            if (direction != 0) {
+                View next = current.focusSearch(direction);
+                if (next != null) next.requestFocus(direction);
+            }
+        }
         act.dispatchKeyEvent(new KeyEvent(now, now + 20, KeyEvent.ACTION_UP, keyCode, 0));
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(180));
         layoutActivity(act);

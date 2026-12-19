@@ -26,14 +26,12 @@ import tv.bilibili.lite.ui.IconDrawable;
 import tv.bilibili.lite.ui.IconView;
 import tv.bilibili.lite.ui.Ui;
 import tv.bilibili.lite.ui.widget.CardGrid;
-import tv.bilibili.lite.ui.widget.ShareDialog;
 import tv.bilibili.lite.ui.widget.TvDialog;
 import tv.bilibili.lite.util.AccountVault;
 import tv.bilibili.lite.util.Async;
 import tv.bilibili.lite.util.Images;
 import tv.bilibili.lite.util.PlaybackMemory;
 import tv.bilibili.lite.util.RecommendMixer;
-import tv.bilibili.lite.util.ShareHub;
 import tv.bilibili.lite.util.Store;
 import tv.bilibili.lite.util.VideoCache;
 
@@ -313,15 +311,6 @@ public final class MePage extends ShellPage {
         grid.setVisibility(VISIBLE);
     }
 
-    private void openLanCastQrDialog() {
-        Context c = getContext();
-        Activity act = (c instanceof Activity) ? (Activity) c : App.get().currentActivity();
-        if (act == null) return;
-        String url = ShareHub.get() != null ? ShareHub.get().homeUrl()
-                : ("http://" + ShareHub.lanIp() + ":8899/");
-        ShareDialog.show(act, "手机连同一 Wi-Fi 扫码：粘贴 B 站分享链接或 BV/ep/直播间号即可直投电视", url, url);
-    }
-
     private boolean upToNavKey(View v, int keyCode, KeyEvent event) {
         if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_UP) {
             if (host != null) host.focusTopNav();
@@ -593,7 +582,7 @@ public final class MePage extends ShellPage {
             pageInfoText.setText("");
             showWorkspaceEmpty(IconView.SHARE, "手机投屏收件箱为空",
                     "手机与电视连接同一 Wi-Fi，扫码即可粘贴 B 站分享链接或 BV 号一键投送到电视播放。",
-                    "显示手机投屏二维码", IconView.SHARE, this::openLanCastQrDialog);
+                    "显示手机投屏二维码", IconView.SHARE, () -> host.openPhoneHelper(false));
             return;
         }
         hideWorkspaceEmpty();
@@ -723,7 +712,7 @@ public final class MePage extends ShellPage {
         }));
 
         items.add(new BentoItem("清理磁盘缓存", "释放图片与视频空间",
-                "哔哩哔哩 TV v1.2.1 · 全架构纯净包", card -> {
+                "哔哩哔哩 TV v1.2.2 · 全架构纯净包", card -> {
             Images.clear();
             VideoCache.clearCache(c);
             if (host != null) host.notice("图片与视频缓存已清理完毕");

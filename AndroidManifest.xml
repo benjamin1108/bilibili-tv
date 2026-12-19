@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="tv.bilibili.lite"
-    android:versionCode="1201"
-    android:versionName="1.2.1">
+    android:versionCode="1202"
+    android:versionName="1.2.2">
 
-    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="28" />
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -15,6 +15,7 @@
 
     <application
         android:name=".App"
+        android:enableOnBackInvokedCallback="false"
         android:label="@string/app_name"
         android:hardwareAccelerated="true"
         android:resizeableActivity="true"

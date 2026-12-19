@@ -13,7 +13,7 @@ elif [ -x "$HOME/Library/Android/sdk/platform-tools/adb" ]; then
 else
     ADB="/opt/android-sdk/platform-tools/adb"
 fi
-APK="${APK:-$ROOT_DIR/build/BilibiliTV-1.0.0.apk}"
+APK="${APK:-$ROOT_DIR/build/BilibiliTV.apk}"
 SHOT_DIR="${1:-$ROOT_DIR/build/emulator-shots}"
 mkdir -p "$SHOT_DIR"
 

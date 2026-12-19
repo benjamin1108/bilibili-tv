@@ -22,8 +22,8 @@ import tv.bilibili.lite.util.Images;
 public final class ShareDialog {
     private ShareDialog() {}
 
-    public static void show(Activity host, String title, String shareUrl, String subtitle) {
-        if (host == null || shareUrl == null || shareUrl.isEmpty()) return;
+    public static Dialog show(Activity host, String title, String shareUrl, String subtitle) {
+        if (host == null || shareUrl == null || shareUrl.isEmpty()) return null;
         Dialog d = new Dialog(host);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
 
@@ -76,5 +76,6 @@ public final class ShareDialog {
             w.setDimAmount(0.62f);
         }
         Ui.forceFocus(close);
+        return d;
     }
 }

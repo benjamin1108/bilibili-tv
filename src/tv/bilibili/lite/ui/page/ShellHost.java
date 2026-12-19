@@ -5,6 +5,7 @@ package tv.bilibili.lite.ui.page;
  */
 public interface ShellHost {
     void focusTopNav();
+    void openPhoneHelper(boolean search);
     void openLogin(boolean addAccount);
     void openAccountSwitcher();
     void applyThemeInPlace();
