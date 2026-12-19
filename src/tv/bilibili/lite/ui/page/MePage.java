@@ -198,6 +198,21 @@ public final class MePage extends ShellPage {
             rail.addView(b, Ui.margin(-1, Ui.dp(c, 37), 0, i == 0 ? 0 : Ui.dp(c, 5), 0, 0));
         }
 
+        TextView update = Ui.action(c, "检查更新", IconView.REFRESH, false);
+        update.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        update.setMinHeight(Ui.dp(c, 37));
+        update.setTextSize(13f);
+        Ui.padding(update, 14, 0, 12, 0);
+        update.setOnFocusChangeListener((v, has) -> {
+            Ui.buttonState(update, has, false);
+            if (has) {
+                handler.removeCallbacks(commitHoverSecTask);
+                pendingHoverSec = -1;
+            }
+        });
+        update.setOnClickListener(v -> host.checkForUpdates());
+        rail.addView(update, Ui.margin(-1, Ui.dp(c, 37), 0, Ui.dp(c, 5), 0, 0));
+
         // ==================== 右侧固定一屏工作台 ====================
         LinearLayout rightStage = Ui.column(c);
         rightStage.setClipChildren(false);
@@ -712,7 +727,7 @@ public final class MePage extends ShellPage {
         }));
 
         items.add(new BentoItem("清理磁盘缓存", "释放图片与视频空间",
-                "哔哩哔哩 TV v1.2.2 · 全架构纯净包", card -> {
+                "保留登录状态、搜索和观看记录", card -> {
             Images.clear();
             VideoCache.clearCache(c);
             if (host != null) host.notice("图片与视频缓存已清理完毕");

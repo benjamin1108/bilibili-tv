@@ -45,6 +45,10 @@
 
 ---
 
+## 应用更新
+
+从 [GitHub Releases](https://github.com/benjamin1108/bilibili-tv/releases/latest) 安装新版。在「我的 → 检查更新」可随时查看进度。自 1.2.3 起改用固定签名。首次迁移请先阅读[安装和自动发版说明](UPDATES.md)。
+
 ## 遥控器快捷操作
 
 ### 在电视上快速搜索
@@ -82,7 +86,7 @@ sh build.sh
 ```
 
 输出安装包位于：
-- `build/BilibiliTV-1.2.2.apk`
+- `build/BilibiliTV-1.2.3.apk`
 - `build/BilibiliTV.apk`
 
 ---

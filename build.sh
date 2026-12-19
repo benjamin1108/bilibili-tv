@@ -38,8 +38,8 @@ esac
 BT="$SDK/build-tools/35.0.0"
 PLATFORM="$SDK/platforms/android-35/android.jar"
 OUT="$ROOT/build"
-VERSION_CODE="${BILI_VERSION_CODE:-1202}"
-VERSION_NAME="${BILI_VERSION_NAME:-1.2.2}"
+VERSION_CODE="${BILI_VERSION_CODE:-$(sed -n 's/.*android:versionCode="\([0-9]*\)".*/\1/p' "$ROOT/AndroidManifest.xml")}"
+VERSION_NAME="${BILI_VERSION_NAME:-$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$ROOT/AndroidManifest.xml")}"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
@@ -97,6 +97,11 @@ done
 
 (cd "$OUT/dex" && "$JDK/jar$EXE" uf "$OUT/unsigned.apk" classes*.dex)
 "$BT/zipalign$EXE" -p -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+
+if [ "${TV_UNSIGNED_ONLY:-0}" = 1 ]; then
+    "$BT/zipalign$EXE" -c -p 4 "$OUT/aligned.apk"
+    exit 0
+fi
 
 if [ ! -f "$ROOT/debug.keystore" ]; then
     "$JDK/keytool$EXE" -genkeypair -keystore "$ROOT/debug.keystore" \

@@ -32,6 +32,7 @@ import tv.bilibili.lite.ui.page.SearchPage;
 import tv.bilibili.lite.ui.page.ShellHost;
 import tv.bilibili.lite.ui.page.ShellPage;
 import tv.bilibili.lite.ui.widget.ShareDialog;
+import tv.bilibili.lite.update.AppUpdater;
 import tv.bilibili.lite.util.AccountVault;
 import tv.bilibili.lite.util.Async;
 import tv.bilibili.lite.util.Images;
@@ -71,6 +72,8 @@ public final class MainActivity extends Activity implements ShellHost, ShareHub.
     private int tabGeneration;
     private boolean resumed;
     private Dialog phoneHelper;
+    private AppUpdater updater;
+    private long lastInput;
     private int pendingHoverTab = -1;
     private final Runnable commitHoverTabTask = () -> {
         if (pendingHoverTab >= 0 && pendingHoverTab != selected && !isFinishing()
@@ -100,6 +103,9 @@ public final class MainActivity extends Activity implements ShellHost, ShareHub.
 
         Theme.applyWindow(this);
         buildShell();
+        updater = new AppUpdater(this,
+                () -> selected == TAB_HOME && pendingHoverTab < 0 && hasWindowFocus()
+                        && !isFinishing() && SystemClock.uptimeMillis() - lastInput >= 3000, savedInstanceState);
         int initialTab = savedInstanceState != null ? savedInstanceState.getInt("tab", TAB_HOME) : TAB_HOME;
         selectTab(initialTab, false);
         Ui.forceFocus(tabViews[initialTab]);
@@ -122,6 +128,7 @@ public final class MainActivity extends Activity implements ShellHost, ShareHub.
             Ui.forceFocus(tabViews[selected]);
         }
         resumed = true;
+        if (updater != null) updater.resume();
         ShareHub hub = ShareHub.get();
         if (hub != null) hub.setListener(this);
     }
@@ -129,11 +136,13 @@ public final class MainActivity extends Activity implements ShellHost, ShareHub.
     @Override
     protected void onPause() {
         resumed = false;
+        if (updater != null) updater.pause();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        if (updater != null) updater.destroy();
         ShareHub hub = ShareHub.get();
         if (hub != null) hub.clearListener(this);
         dismissPhoneHelper();
@@ -152,7 +161,13 @@ public final class MainActivity extends Activity implements ShellHost, ShareHub.
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         outState.putInt("tab", selected);
+        if (updater != null) updater.save(outState);
         super.onSaveInstanceState(outState);
+    }
+
+    @Override
+    public void checkForUpdates() {
+        if (updater != null) updater.manual();
     }
 
     @Override
@@ -593,6 +608,7 @@ public final class MainActivity extends Activity implements ShellHost, ShareHub.
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        lastInput = SystemClock.uptimeMillis();
         int key = event.getKeyCode();
         if (event.getAction() == KeyEvent.ACTION_DOWN && key == KeyEvent.KEYCODE_DPAD_UP) {
             View cur = activeFocus();
